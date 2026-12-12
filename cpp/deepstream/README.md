@@ -61,7 +61,9 @@ processor.deinit();
 
 `init(video_path, DetectorVariant)` is a shortcut for the default configuration.
 Results are one per decoded frame and keep video order. No-face frames return
-`kOk` with an empty `face`.
+`kOk` with an empty `face`. Set `Config::collect_timing = true` to populate
+`Result::timing` with per-stage measurements (see
+[Performance measurement](#performance-measurement)).
 
 ## Geometry / limitations
 
@@ -119,6 +121,7 @@ early. `--gpu-id N` moves the whole pipeline to another GPU, and
 
 The first run builds TensorRT engines next to the ONNX files
 (`pretrained/*.engine`, about 30 s per model); later runs deserialize them.
+`init: ... ms` reports that startup separately from the per-frame timings.
 Each engine has a `.model-fingerprint` sidecar, so replacing or reconverting an
 ONNX file at the same path invalidates the cached engine instead of silently
 loading old weights. Engine builds are serialized across processes with
@@ -129,6 +132,56 @@ Generated nvinfer configs are written to per-instance directories under
 `deinit()`. `mkdtemp` makes the names unique across processes and containers.
 This lets multiple processors run at once without sharing writable config
 files. `pretrained/` is gitignored.
+
+## Performance measurement
+
+`--timing` attaches extra pad probes and fills `Result::timing` with per-frame
+wall-clock stage timings (milliseconds). `--warmup N` drops the first N frames
+from the statistics. `--verbose` also prints each frame's breakdown.
+
+```bash
+cpp/deepstream/build/face_ds_cli --pretrained pretrained --video clip.mp4 \
+  --timing --warmup 30
+```
+
+The end-of-run table reports mean/p50/p95/p99/max for frames with and without a
+face. Throughput is consumer throughput: wall-clock time from the first frame
+after warm-up until the last one is consumed, including per-frame CLI work but
+excluding the trailing end-of-stream call. Decoding starts during `init()`, so
+early frames can already be buffered; use a long enough window for
+steady-state numbers.
+
+| Field | Interval |
+|---|---|
+| `total_ms` | `nvstreammux` output -> `process()` return |
+| `detector_ms` | detector `nvinfer` sink -> src |
+| `detection_ms` | CPU tensor decode + weighted NMS + largest-box selection + landmark crop construction |
+| `convert_ms` | `nvstreammux` output -> detector sink (`nvvideoconvert`, RGBA capsfilter, scheduling) |
+| `queue_ms` | end of CPU detection -> landmarker sink, including the pipeline queue |
+| `landmarker_ms` | landmarker `nvinfer` sink -> src |
+| `tail_ms` | landmarker src -> appsink arrival |
+| `sink_wait_ms` | appsink arrival -> `process()` pulled the sample |
+| `parse_ms` | landmark projection, result assembly and sample release |
+| `process_ms` | whole `process()` call, including waiting for a sample and sample release |
+
+Caveats:
+
+- `total_ms` starts at the `nvstreammux` output and excludes demux and video
+  decode. `process_ms` is the wall-clock duration of the call, so it can also
+  include waiting for demux/decode and file I/O; neither value is
+  camera-to-result latency. Timestamps come from the host `steady_clock`, not
+  from buffer PTS.
+- `nvinfer` stages include scheduling, preprocessing and output handling, not
+  only GPU kernel time.
+- `process_ms` is not the frame latency: a frame may already be queued in the
+  appsink when `process()` is called.
+- The pad probes add overhead; compare against a run without `--timing` when
+  measuring peak throughput.
+- With `--json`, each frame object gains a `timing` object while `--timing` is
+  enabled, so results can be post-processed directly.
+- For GPU kernel detail, profile a separate run with Nsight Systems. The custom
+  CPU stages are bracketed by the probes, so they are visible as gaps between
+  the `nvinfer` ranges.
 
 ### Short-clip test
 

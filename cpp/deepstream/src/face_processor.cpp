@@ -299,6 +299,57 @@ struct FaceProcessor::Impl {
   mutable std::mutex detection_mutex;
   mutable std::unordered_map<std::uint64_t, DetectionMeta> detections;
 
+  using Clock = std::chrono::steady_clock;
+
+  // Timestamps captured on the GStreamer streaming threads and consumed by
+  // process(). Only maintained when config.collect_timing is set.
+  struct TimingEntry {
+    Clock::time_point mux;
+    Clock::time_point det_in;
+    Clock::time_point det_out;
+    Clock::time_point decode_start;
+    Clock::time_point decode_end;
+    Clock::time_point lmk_in;
+    Clock::time_point lmk_out;
+    Clock::time_point sink;
+  };
+  mutable std::mutex timing_mutex;
+  mutable std::unordered_map<std::uint64_t, TimingEntry> timings;
+  struct PadProbe {
+    GstPad* pad = nullptr;
+    gulong id = 0;
+  };
+  std::vector<PadProbe> timing_probes;
+
+  static double ms_between(Clock::time_point begin, Clock::time_point end) {
+    const Clock::time_point unset{};
+    if (begin == unset || end == unset || end < begin) return 0.0;
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+  }
+
+  void timing_begin(std::uint64_t frame_num, Clock::time_point now) {
+    if (!config.collect_timing) return;
+    std::lock_guard<std::mutex> lock(timing_mutex);
+    timings[frame_num].mux = now;
+  }
+
+  void timing_mark(std::uint64_t frame_num, Clock::time_point TimingEntry::*field,
+                   Clock::time_point now) {
+    if (!config.collect_timing) return;
+    std::lock_guard<std::mutex> lock(timing_mutex);
+    auto it = timings.find(frame_num);
+    if (it != timings.end()) it->second.*field = now;
+  }
+
+  std::optional<TimingEntry> take_timing(std::uint64_t frame_num) const {
+    std::lock_guard<std::mutex> lock(timing_mutex);
+    auto it = timings.find(frame_num);
+    if (it == timings.end()) return std::nullopt;
+    TimingEntry entry = it->second;
+    timings.erase(it);
+    return entry;
+  }
+
   void set_error(const std::string& message) {
     std::lock_guard<std::mutex> lock(error_mutex);
     if (pipeline_error.empty()) pipeline_error = message;
@@ -332,6 +383,17 @@ struct FaceProcessor::Impl {
   }
 
   void teardown() {
+    for (PadProbe& probe : timing_probes) {
+      if (probe.pad && probe.id != 0) {
+        gst_pad_remove_probe(probe.pad, probe.id);
+      }
+      if (probe.pad) gst_object_unref(probe.pad);
+    }
+    timing_probes.clear();
+    {
+      std::lock_guard<std::mutex> lock(timing_mutex);
+      timings.clear();
+    }
     if (pipeline) {
       if (detector_src && detector_probe != 0) {
         gst_pad_remove_probe(detector_src, detector_probe);
@@ -672,6 +734,111 @@ struct FaceProcessor::Impl {
     return result;
   }
 
+  // Converts the timestamps captured by the pad probes into Result::timing.
+  // A timing entry may be missing if a frame was dropped upstream; the derived
+  // fields then stay 0.
+  void finalize_timing(Result& result, Clock::time_point call_start,
+                       Clock::time_point pull_done,
+                       Clock::time_point end) const {
+    if (!config.collect_timing) return;
+    if (result.status == Status::kError) return;
+    const std::optional<TimingEntry> entry = take_timing(result.frame_index);
+    if (!entry) return;
+    FrameTiming timing;
+    timing.measured = true;
+    timing.detector_ms = ms_between(entry->det_in, entry->det_out);
+    timing.detection_ms = ms_between(entry->decode_start, entry->decode_end);
+    timing.convert_ms = ms_between(entry->mux, entry->det_in);
+    timing.queue_ms = ms_between(entry->decode_end, entry->lmk_in);
+    timing.landmarker_ms = ms_between(entry->lmk_in, entry->lmk_out);
+    timing.tail_ms = ms_between(entry->lmk_out, entry->sink);
+    timing.sink_wait_ms = ms_between(entry->sink, pull_done);
+    timing.parse_ms = ms_between(pull_done, end);
+    timing.process_ms = ms_between(call_start, end);
+    timing.total_ms = ms_between(entry->mux, end);
+    result.timing = timing;
+  }
+
+  GstPadProbeReturn on_mux_buffer(GstPadProbeInfo* info) {
+    GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buffer) return GST_PAD_PROBE_OK;
+    NvDsBatchMeta* batch_meta = gst_buffer_get_nvds_batch_meta(buffer);
+    if (!batch_meta) return GST_PAD_PROBE_OK;
+    const Clock::time_point now = Clock::now();
+    for (NvDsMetaList* item = batch_meta->frame_meta_list; item;
+         item = item->next) {
+      auto* frame_meta = static_cast<NvDsFrameMeta*>(item->data);
+      if (!frame_meta) continue;
+      timing_begin(static_cast<std::uint64_t>(frame_meta->frame_num), now);
+    }
+    return GST_PAD_PROBE_OK;
+  }
+
+  GstPadProbeReturn mark_buffer_time(GstPadProbeInfo* info,
+                                     Clock::time_point TimingEntry::*field) {
+    GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buffer) return GST_PAD_PROBE_OK;
+    NvDsBatchMeta* batch_meta = gst_buffer_get_nvds_batch_meta(buffer);
+    if (!batch_meta) return GST_PAD_PROBE_OK;
+    const Clock::time_point now = Clock::now();
+    for (NvDsMetaList* item = batch_meta->frame_meta_list; item;
+         item = item->next) {
+      auto* frame_meta = static_cast<NvDsFrameMeta*>(item->data);
+      if (!frame_meta) continue;
+      timing_mark(static_cast<std::uint64_t>(frame_meta->frame_num), field, now);
+    }
+    return GST_PAD_PROBE_OK;
+  }
+
+  static GstPadProbeReturn mux_probe_cb(GstPad*, GstPadProbeInfo* info,
+                                        gpointer data) {
+    return static_cast<Impl*>(data)->on_mux_buffer(info);
+  }
+
+  static GstPadProbeReturn det_sink_probe_cb(GstPad*, GstPadProbeInfo* info,
+                                             gpointer data) {
+    return static_cast<Impl*>(data)->mark_buffer_time(
+        info, &TimingEntry::det_in);
+  }
+
+  static GstPadProbeReturn lmk_sink_probe_cb(GstPad*, GstPadProbeInfo* info,
+                                             gpointer data) {
+    return static_cast<Impl*>(data)->mark_buffer_time(
+        info, &TimingEntry::lmk_in);
+  }
+
+  static GstPadProbeReturn lmk_src_probe_cb(GstPad*, GstPadProbeInfo* info,
+                                            gpointer data) {
+    return static_cast<Impl*>(data)->mark_buffer_time(
+        info, &TimingEntry::lmk_out);
+  }
+
+  static GstPadProbeReturn sink_probe_cb(GstPad*, GstPadProbeInfo* info,
+                                         gpointer data) {
+    return static_cast<Impl*>(data)->mark_buffer_time(
+        info, &TimingEntry::sink);
+  }
+
+  // Attaches a per-frame timestamp probe and records it for teardown.
+  bool attach_timing_probe(GstElement* element, const char* pad_name,
+                           GstPadProbeCallback callback) {
+    GstPad* pad = gst_element_get_static_pad(element, pad_name);
+    if (!pad) {
+      last_error = std::string("timing: element has no ") + pad_name + " pad";
+      return false;
+    }
+    const gulong id =
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, callback, this,
+                          nullptr);
+    if (id == 0) {
+      gst_object_unref(pad);
+      last_error = std::string("timing: cannot attach ") + pad_name + " probe";
+      return false;
+    }
+    timing_probes.push_back({pad, id});
+    return true;
+  }
+
   GstPadProbeReturn on_detector_buffer(GstPadProbeInfo* info) {
     GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
     if (!buffer) return GST_PAD_PROBE_OK;
@@ -686,6 +853,14 @@ struct FaceProcessor::Impl {
            item = item->next) {
         auto* frame_meta = static_cast<NvDsFrameMeta*>(item->data);
         if (!frame_meta) continue;
+        const std::uint64_t frame_num =
+            static_cast<std::uint64_t>(frame_meta->frame_num);
+        // All CPU work between the detector src pad and the landmarker sink
+        // belongs to detection_ms, including width resolution and ROI
+        // construction.
+        const Clock::time_point decode_start = Clock::now();
+        timing_mark(frame_num, &TimingEntry::det_out, decode_start);
+        timing_mark(frame_num, &TimingEntry::decode_start, decode_start);
         const int width = frame_meta->pipeline_width
                               ? static_cast<int>(frame_meta->pipeline_width)
                               : config.output_width;
@@ -695,9 +870,9 @@ struct FaceProcessor::Impl {
         const auto detection = decode_detector(frame_meta, width, height);
         if (detection) {
           add_face_metadata(batch_meta, frame_meta, *detection, width, height);
-          store_detection(
-              static_cast<std::uint64_t>(frame_meta->frame_num), *detection);
+          store_detection(frame_num, *detection);
         }
+        timing_mark(frame_num, &TimingEntry::decode_end, Clock::now());
       }
     } catch (const std::exception& e) {
       set_error(std::string("detector probe: ") + e.what());
@@ -987,6 +1162,26 @@ struct FaceProcessor::Impl {
       return false;
     }
 
+    if (config.collect_timing) {
+      GstElement* mux = gst_bin_get_by_name(GST_BIN(pipeline), "mux");
+      if (!mux) {
+        last_error = "timing: pipeline is missing the nvstreammux element";
+        teardown();
+        return false;
+      }
+      const bool attached =
+          attach_timing_probe(mux, "src", &Impl::mux_probe_cb) &&
+          attach_timing_probe(detector, "sink", &Impl::det_sink_probe_cb) &&
+          attach_timing_probe(landmarker, "sink", &Impl::lmk_sink_probe_cb) &&
+          attach_timing_probe(landmarker, "src", &Impl::lmk_src_probe_cb) &&
+          attach_timing_probe(sink, "sink", &Impl::sink_probe_cb);
+      gst_object_unref(mux);
+      if (!attached) {
+        teardown();
+        return false;
+      }
+    }
+
     const auto timeout_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(kEngineBuildTimeout)
             .count();
@@ -1080,6 +1275,7 @@ Result FaceProcessor::process() {
     GstSample* sample = gst_app_sink_try_pull_sample(
         GST_APP_SINK(impl_->sink), 100 * GST_MSECOND);
     if (sample) {
+      const auto pull_done = std::chrono::steady_clock::now();
       try {
         result = impl_->parse_sample(sample);
       } catch (const std::exception& e) {
@@ -1087,6 +1283,8 @@ Result FaceProcessor::process() {
         result.error = std::string("frame parse: ") + e.what();
       }
       gst_sample_unref(sample);
+      const auto end = std::chrono::steady_clock::now();
+      impl_->finalize_timing(result, start, pull_done, end);
       return result;
     }
 

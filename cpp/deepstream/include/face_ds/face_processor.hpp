@@ -35,6 +35,10 @@ struct Config {
   // process() fails if the pipeline produces neither a frame nor an error for
   // this long.
   int stall_timeout_ms = 30000;
+  // Populate Result::timing with per-stage wall-clock measurements. This adds
+  // pad probes to the pipeline and is intended for benchmarking; leave it off
+  // for maximum throughput.
+  bool collect_timing = false;
 };
 
 struct Point2f {
@@ -69,11 +73,44 @@ enum class Status {
   kError        // pipeline/inference failed; error is set
 };
 
+// Per-frame wall-clock stage timings in milliseconds. Populated only when
+// Config::collect_timing is true. The stage intervals are disjoint, but they are
+// not pure GPU kernel times: nvinfer stages include scheduling, preprocessing
+// and output handling. A stage that was not measured stays 0.
+struct FrameTiming {
+  bool measured = false;
+  // nvstreammux output -> process() return. End-to-end latency through the
+  // detector, landmarker and appsink. Excludes demux and video decode.
+  double total_ms = 0.0;
+  // Detector nvinfer sink -> src (preprocessing + inference + output).
+  double detector_ms = 0.0;
+  // CPU tensor decode + weighted NMS + largest-box selection + landmark crop
+  // construction, measured inside the detector pad probe.
+  double detection_ms = 0.0;
+  // nvstreammux output -> detector sink: nvvideoconvert, RGBA capsfilter and
+  // scheduling before the detector sees the frame.
+  double convert_ms = 0.0;
+  // End of CPU detection -> landmarker sink, including the pipeline queue.
+  double queue_ms = 0.0;
+  // Landmarker nvinfer sink -> src.
+  double landmarker_ms = 0.0;
+  // Landmarker src -> appsink arrival.
+  double tail_ms = 0.0;
+  // Appsink arrival -> process() pulled the sample.
+  double sink_wait_ms = 0.0;
+  // decode_landmarks() and sample release: landmark projection, result
+  // assembly and buffer unref.
+  double parse_ms = 0.0;
+  // Whole process() call, including waiting for a sample and sample release.
+  double process_ms = 0.0;
+};
+
 struct Result {
   Status status = Status::kOk;
   std::optional<Face> face;
   std::uint64_t frame_index = 0;  // source frame number (0-based)
   std::string error;              // set only when status is kError
+  FrameTiming timing;             // measured only with Config::collect_timing
 
   bool ok() const { return status != Status::kError; }
 };

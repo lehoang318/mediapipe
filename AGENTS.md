@@ -101,3 +101,7 @@ cpp/deepstream/build/face_ds_cli --pretrained pretrained --video clip.mp4
   `NvDsObjectMeta` for the secondary `nvinfer`; detection details travel in a
   mutex-protected frame-number map, not custom DeepStream user metadata. Keep
   that split when changing the metadata path.
+- `face_ds_cli --timing` adds pad probes on mux, detector, landmarker and
+  appsink and reports wall-clock stage timings from `Result::timing`. They
+  exclude demux/decode and are not pure GPU kernel times; use Nsight Systems
+  for kernel-level profiling.

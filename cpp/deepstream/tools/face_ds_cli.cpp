@@ -10,6 +10,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -19,6 +20,7 @@ void usage(const char* argv0) {
       << " --video PATH [--pretrained DIR] [--far] [--gpu-id N]\n"
       << "       [--output-width N] [--output-height N] [--max-frames N]\n"
       << "       [--min-score F] [--nms-iou F] [--json PATH] [--verbose]\n"
+      << "       [--timing] [--warmup N]\n"
       << "  --video PATH        input video file (DeepStream decodes it)\n"
       << "  --pretrained DIR    directory with ONNX models (default pretrained)\n"
       << "  --far               use the far-range detector\n"
@@ -29,7 +31,10 @@ void usage(const char* argv0) {
       << "  --min-score F       detector score threshold (default 0.7)\n"
       << "  --nms-iou F         NMS IoU threshold (default 0.5)\n"
       << "  --json PATH         write per-frame results as JSON\n"
-      << "  --verbose           print every frame\n";
+      << "  --verbose           print every frame\n"
+      << "  --timing            collect per-stage frame timings and print a\n"
+      << "                      latency summary at the end\n"
+      << "  --warmup N          exclude the first N frames from timing stats\n";
 }
 
 std::string json_escape(const std::string& value) {
@@ -75,28 +80,111 @@ bool finite(const face_ds::Face& face) {
   return face.landmarks.size() == 478;
 }
 
+void write_timing_json(std::ostream& out, const face_ds::FrameTiming& timing) {
+  out << ",\"timing\":{\"total_ms\":" << timing.total_ms
+      << ",\"detector_ms\":" << timing.detector_ms
+      << ",\"detection_ms\":" << timing.detection_ms
+      << ",\"convert_ms\":" << timing.convert_ms
+      << ",\"queue_ms\":" << timing.queue_ms
+      << ",\"landmarker_ms\":" << timing.landmarker_ms
+      << ",\"tail_ms\":" << timing.tail_ms
+      << ",\"sink_wait_ms\":" << timing.sink_wait_ms
+      << ",\"parse_ms\":" << timing.parse_ms
+      << ",\"process_ms\":" << timing.process_ms << "}";
+}
+
 void write_json_face(std::ostream& out, const face_ds::Result& result) {
   out << "{\"frame\":" << result.frame_index;
   if (!result.face) {
-    out << ",\"face\":null}";
-    return;
+    out << ",\"face\":null";
+  } else {
+    const auto& face = *result.face;
+    out << ",\"face\":{\"score\":" << face.score
+        << ",\"presence\":" << face.presence << ",\"box\":[" << face.box[0]
+        << "," << face.box[1] << "," << face.box[2] << "," << face.box[3]
+        << "],\"keypoints\":[";
+    for (std::size_t i = 0; i < face.keypoints.size(); ++i) {
+      if (i) out << ",";
+      out << "[" << face.keypoints[i].x << "," << face.keypoints[i].y << "]";
+    }
+    out << "],\"landmarks\":[";
+    for (std::size_t i = 0; i < face.landmarks.size(); ++i) {
+      if (i) out << ",";
+      out << "[" << face.landmarks[i].x << "," << face.landmarks[i].y << ","
+          << face.landmarks[i].z << "]";
+    }
+    out << "]}";
   }
-  const auto& face = *result.face;
-  out << ",\"face\":{\"score\":" << face.score
-      << ",\"presence\":" << face.presence << ",\"box\":[" << face.box[0] << ","
-      << face.box[1] << "," << face.box[2] << "," << face.box[3] << "]"
-      << ",\"keypoints\":[";
-  for (std::size_t i = 0; i < face.keypoints.size(); ++i) {
-    if (i) out << ",";
-    out << "[" << face.keypoints[i].x << "," << face.keypoints[i].y << "]";
-  }
-  out << "],\"landmarks\":[";
-  for (std::size_t i = 0; i < face.landmarks.size(); ++i) {
-    if (i) out << ",";
-    out << "[" << face.landmarks[i].x << "," << face.landmarks[i].y << ","
-        << face.landmarks[i].z << "]";
-  }
-  out << "]}}";
+  if (result.timing.measured) write_timing_json(out, result.timing);
+  out << "}";
+}
+
+struct Stats {
+  std::size_t count = 0;
+  double mean = 0.0;
+  double p50 = 0.0;
+  double p95 = 0.0;
+  double p99 = 0.0;
+  double max = 0.0;
+};
+
+// Nearest-rank percentile over a sorted sample.
+double percentile(const std::vector<double>& sorted, double fraction) {
+  if (sorted.empty()) return 0.0;
+  const std::size_t rank = static_cast<std::size_t>(
+      std::ceil(fraction * static_cast<double>(sorted.size())));
+  const std::size_t index =
+      rank == 0 ? 0 : std::min(rank - 1, sorted.size() - 1);
+  return sorted[index];
+}
+
+Stats summarize(std::vector<double> values) {
+  Stats stats;
+  stats.count = values.size();
+  if (values.empty()) return stats;
+  double sum = 0.0;
+  for (double value : values) sum += value;
+  stats.mean = sum / static_cast<double>(values.size());
+  std::sort(values.begin(), values.end());
+  stats.p50 = percentile(values, 0.50);
+  stats.p95 = percentile(values, 0.95);
+  stats.p99 = percentile(values, 0.99);
+  stats.max = values.back();
+  return stats;
+}
+
+void print_timing_row(const char* name,
+                      const std::vector<face_ds::FrameTiming>& samples,
+                      double face_ds::FrameTiming::*field) {
+  std::vector<double> values;
+  values.reserve(samples.size());
+  for (const auto& sample : samples) values.push_back(sample.*field);
+  const Stats stats = summarize(std::move(values));
+  std::cout << "  " << std::left << std::setw(12) << name << std::right
+            << std::fixed << std::setprecision(3) << std::setw(9) << stats.mean
+            << std::setw(9) << stats.p50 << std::setw(9) << stats.p95
+            << std::setw(9) << stats.p99 << std::setw(9) << stats.max
+            << "\n";
+}
+
+void print_timing_table(
+    const std::string& label,
+    const std::vector<face_ds::FrameTiming>& samples) {
+  if (samples.empty()) return;
+  std::cout << "\ntiming: " << label << " (ms, n=" << samples.size() << ")\n";
+  std::cout << "  " << std::left << std::setw(12) << "stage" << std::right
+            << std::setw(9) << "mean" << std::setw(9) << "p50" << std::setw(9)
+            << "p95" << std::setw(9) << "p99" << std::setw(9) << "max" << "\n";
+  print_timing_row("total", samples, &face_ds::FrameTiming::total_ms);
+  print_timing_row("process", samples, &face_ds::FrameTiming::process_ms);
+  print_timing_row("detector", samples, &face_ds::FrameTiming::detector_ms);
+  print_timing_row("detection", samples, &face_ds::FrameTiming::detection_ms);
+  print_timing_row("convert", samples, &face_ds::FrameTiming::convert_ms);
+  print_timing_row("queue", samples, &face_ds::FrameTiming::queue_ms);
+  print_timing_row("landmarker", samples, &face_ds::FrameTiming::landmarker_ms);
+  print_timing_row("tail", samples, &face_ds::FrameTiming::tail_ms);
+  print_timing_row("sink_wait", samples, &face_ds::FrameTiming::sink_wait_ms);
+  print_timing_row("parse", samples, &face_ds::FrameTiming::parse_ms);
 }
 
 }  // namespace
@@ -104,6 +192,7 @@ void write_json_face(std::ostream& out, const face_ds::Result& result) {
 int main(int argc, char** argv) {
   face_ds::Config config;
   long max_frames = 0;
+  long warmup_frames = 0;
   bool verbose = false;
   std::string json_path;
 
@@ -136,6 +225,10 @@ int main(int argc, char** argv) {
       config.nms_iou = std::stof(value("--nms-iou"));
     } else if (arg == "--json") {
       json_path = value("--json");
+    } else if (arg == "--timing") {
+      config.collect_timing = true;
+    } else if (arg == "--warmup") {
+      warmup_frames = std::stol(value("--warmup"));
     } else if (arg == "--verbose") {
       verbose = true;
     } else if (arg == "-h" || arg == "--help") {
@@ -154,6 +247,14 @@ int main(int argc, char** argv) {
   }
   if (max_frames < 0) {
     std::cerr << "error: --max-frames must be >= 0\n";
+    return 2;
+  }
+  if (warmup_frames < 0) {
+    std::cerr << "error: --warmup must be >= 0\n";
+    return 2;
+  }
+  if (warmup_frames > 0 && !config.collect_timing) {
+    std::cerr << "error: --warmup requires --timing\n";
     return 2;
   }
 
@@ -196,8 +297,16 @@ int main(int argc, char** argv) {
   float score_min = std::numeric_limits<float>::infinity();
   float score_max = -std::numeric_limits<float>::infinity();
   bool wrote_json = false;
+  std::vector<face_ds::FrameTiming> face_timings;
+  std::vector<face_ds::FrameTiming> no_face_timings;
+  long window_frames = 0;  // frames counted in the throughput window
+  std::chrono::steady_clock::time_point measured_start{};
+  std::chrono::steady_clock::time_point measured_end{};
 
   while (max_frames == 0 || frames < max_frames) {
+    if (config.collect_timing && frames == warmup_frames) {
+      measured_start = std::chrono::steady_clock::now();
+    }
     face_ds::Result result = processor.process();
     if (result.status == face_ds::Status::kEndOfStream) break;
     if (result.status == face_ds::Status::kError) {
@@ -208,6 +317,11 @@ int main(int argc, char** argv) {
       return 1;
     }
     ++frames;
+    const bool in_warmup = frames <= warmup_frames;
+    if (result.timing.measured && !in_warmup) {
+      (result.face ? face_timings : no_face_timings)
+          .push_back(result.timing);
+    }
     if (json) {
       if (wrote_json) json << ",";
       write_json_face(json, result);
@@ -232,6 +346,21 @@ int main(int argc, char** argv) {
     } else if (verbose) {
       std::cout << "frame " << result.frame_index << " no face\n";
     }
+    if (verbose && result.timing.measured) {
+      const auto& t = result.timing;
+      std::cout << "  timing: total=" << std::setprecision(3) << t.total_ms
+                << " det=" << t.detector_ms << " decode=" << t.detection_ms
+                << " conv=" << t.convert_ms << " queue=" << t.queue_ms
+                << " lmk=" << t.landmarker_ms
+                << " tail=" << t.tail_ms << " sink=" << t.sink_wait_ms
+                << " parse=" << t.parse_ms << " process=" << t.process_ms
+                << " ms\n";
+    }
+    if (!in_warmup) {
+      ++window_frames;
+      // Excludes the trailing end-of-stream call.
+      measured_end = std::chrono::steady_clock::now();
+    }
   }
 
   const double run_ms =
@@ -255,5 +384,23 @@ int main(int argc, char** argv) {
   if (run_ms > 0.0)
     std::cout << "  (" << (frames * 1000.0 / run_ms) << " fps)";
   std::cout << "\n";
+
+  if (config.collect_timing) {
+    if (warmup_frames > 0)
+      std::cout << "warmup: first " << warmup_frames
+                << " frames excluded from timing\n";
+    print_timing_table("frames with face", face_timings);
+    print_timing_table("frames without face", no_face_timings);
+    const double window_ms = std::chrono::duration<double, std::milli>(
+                                 measured_end - measured_start)
+                                 .count();
+    if (window_frames > 0 && window_ms > 0.0) {
+      std::cout << "measured throughput: "
+                << (window_frames * 1000.0 / window_ms) << " fps ("
+                << window_frames << " frames after warm-up)\n";
+    } else {
+      std::cout << "timing: no measured frames\n";
+    }
+  }
   return invalid == 0 ? 0 : 1;
 }
