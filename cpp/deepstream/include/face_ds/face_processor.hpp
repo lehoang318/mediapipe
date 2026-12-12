@@ -23,15 +23,28 @@ struct Config {
   DetectorVariant detector = DetectorVariant::kNearRange;
   float min_score = 0.7f;
   float nms_iou = 0.5f;
-  // Applied to the decoder, converters, mux and both inference elements.
+  // Applied to the decoder, converters, mux, preprocessing and both inference
+  // elements.
   int gpu_id = 0;
-  // Parent directory for per-instance generated nvinfer configs. Empty ->
-  // <pretrained>/deepstream/cpp.
+  // Parent directory for per-instance generated nvinfer/nvdspreprocess
+  // configs. Empty -> <pretrained>/deepstream/cpp.
   std::string runtime_dir;
   // Frames are scaled to this size by nvstreammux; coordinates are in this
   // space. The default matches the 720p input this library is built for.
   int output_width = 1280;
   int output_height = 720;
+  // Rotate the landmark crop to align the detector eye line, matching the
+  // MediaPipe landmark graph. This inserts nvdspreprocess and a custom CUDA
+  // preprocessing library before the landmarker. When false, the older
+  // axis-aligned square crop path is used.
+  bool rotate_landmarks = true;
+  // Path to libface_ds_preprocess.so. Empty resolves FACE_DS_PREPROCESS_LIB,
+  // then a copy next to the executable, then the build-tree default. A
+  // non-empty path (or environment variable) must exist and is not silently
+  // replaced by a fallback.
+  std::string preprocess_lib_path;
+  // Input layer name of the landmarker ONNX model.
+  std::string landmark_input_name = "input_12";
   // process() fails if the pipeline produces neither a frame nor an error for
   // this long.
   int stall_timeout_ms = 30000;
@@ -48,7 +61,7 @@ struct Point2f {
 
 struct Landmark {
   // Full-frame pixel coordinates. z uses the same scale as x/y and is relative
-  // to the face crop, matching the existing Python/C++ pipelines.
+  // to the landmark ROI, matching the existing Python/C++ pipelines.
   float x = 0.0f;
   float y = 0.0f;
   float z = 0.0f;
@@ -58,8 +71,7 @@ struct Face {
   float score = 0.0f;     // detector confidence
   float presence = 0.0f;  // sigmoid of the landmarker presence logit
   // x, y, width, height in output-frame pixels. This is the detector box, not
-  // the expanded crop sent to the landmarker. That crop is an axis-aligned
-  // square of up to 1.5x the longest box side, clipped to the frame.
+  // the expanded crop sent to the landmarker.
   std::array<float, 4> box{0.0f, 0.0f, 0.0f, 0.0f};
   // Detector keypoints (left eye, right eye, nose, mouth, left ear, right ear),
   // in output-frame pixels.
@@ -90,8 +102,11 @@ struct FrameTiming {
   // nvstreammux output -> detector sink: nvvideoconvert, RGBA capsfilter and
   // scheduling before the detector sees the frame.
   double convert_ms = 0.0;
-  // End of CPU detection -> landmarker sink, including the pipeline queue.
+  // End of CPU detection -> nvdspreprocess sink, including the pipeline queue.
   double queue_ms = 0.0;
+  // nvdspreprocess sink -> landmarker sink: ROI transform, custom tensor
+  // preparation and handoff to nvinfer. Zero when rotate_landmarks is false.
+  double preprocess_ms = 0.0;
   // Landmarker nvinfer sink -> src.
   double landmarker_ms = 0.0;
   // Landmarker src -> appsink arrival.

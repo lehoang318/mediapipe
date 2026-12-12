@@ -9,6 +9,7 @@
 #include <gstnvdsinfer.h>
 #include <gstnvdsmeta.h>
 #include <nvdsmeta.h>
+#include <nvdspreprocess_meta.h>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -39,15 +40,127 @@ namespace {
 
 constexpr guint kDetectorUniqueId = 1;
 constexpr guint kLandmarkerUniqueId = 2;
+constexpr guint kPreprocessUniqueId = 6;
 constexpr int kLandmarkSize = 256;
+constexpr int kLandmarkProcessingSize = 512;
+constexpr float kRoiScale = 1.5f;
+constexpr double kPi = 3.14159265358979323846;
 constexpr auto kEngineBuildTimeout = std::chrono::seconds(180);
 std::once_flag g_gst_init_once;
+
+// The landmark ROI in full-frame pixels. width/height are already expanded by
+// kRoiScale; rotation is the detector eye-line angle in radians.
+struct LandmarkRoi {
+  float center_x = 0.0f;
+  float center_y = 0.0f;
+  float width = 0.0f;
+  float height = 0.0f;
+  float rotation = 0.0f;
+};
 
 struct DetectionMeta {
   float score = 0.0f;
   std::array<float, 4> box{};         // x, y, w, h in output-frame pixels
   std::array<float, 12> keypoints{};  // six (x, y) pairs in pixels
+  LandmarkRoi roi;
 };
+
+// Even-aligned integer rectangle, always inside [0, width] x [0, height].
+struct PixelRect {
+  int left = 0;
+  int top = 0;
+  int width = 0;
+  int height = 0;
+};
+
+PixelRect rotated_roi_bounds(const LandmarkRoi& roi, int image_width,
+                             int image_height) {
+  PixelRect rect;
+  if (image_width < 2 || image_height < 2) return rect;
+  const double c = std::abs(std::cos(roi.rotation));
+  const double s = std::abs(std::sin(roi.rotation));
+  // The reference warps a square of side max(width, height): FIT-scaling into
+  // the landmarker's square input samples a square even when the ROI itself is
+  // not square. Cover that whole square so the extra strips are not black.
+  const double side = std::max(double(roi.width), double(roi.height));
+  const double extent = 0.5 * side * (c + s);
+  double left = std::clamp(double(roi.center_x) - extent, 0.0,
+                           double(image_width));
+  double right = std::clamp(double(roi.center_x) + extent, 0.0,
+                            double(image_width));
+  double top = std::clamp(double(roi.center_y) - extent, 0.0,
+                          double(image_height));
+  double bottom = std::clamp(double(roi.center_y) + extent, 0.0,
+                             double(image_height));
+
+  int l = static_cast<int>(std::floor(left)) & ~1;
+  int t = static_cast<int>(std::floor(top)) & ~1;
+  // Round the far edges up so the even-aligned crop still covers the ROI.
+  int r = std::min((static_cast<int>(std::ceil(right)) + 1) & ~1,
+                   image_width & ~1);
+  int b = std::min((static_cast<int>(std::ceil(bottom)) + 1) & ~1,
+                   image_height & ~1);
+  int w = r - l;
+  int h = b - t;
+  if (w < 2) {
+    w = 2;
+    l = std::clamp(l, 0, std::max(0, image_width - 2)) & ~1;
+  }
+  if (h < 2) {
+    h = 2;
+    t = std::clamp(t, 0, std::max(0, image_height - 2)) & ~1;
+  }
+  rect.left = std::clamp(l, 0, std::max(0, image_width - w)) & ~1;
+  rect.top = std::clamp(t, 0, std::max(0, image_height - h)) & ~1;
+  rect.width = w;
+  rect.height = h;
+  return rect;
+}
+
+std::filesystem::path resolve_preprocess_lib(const std::string& configured,
+                                             std::string* error) {
+  std::error_code ec;
+  auto usable = [&](const std::filesystem::path& path,
+                    std::filesystem::path* resolved) {
+    if (path.empty()) return false;
+    const auto absolute = std::filesystem::absolute(path, ec);
+    if (ec) return false;
+    ec.clear();
+    if (!std::filesystem::is_regular_file(absolute, ec) || ec) return false;
+    *resolved = absolute;
+    return true;
+  };
+
+  std::filesystem::path resolved;
+  if (!configured.empty()) {
+    if (usable(configured, &resolved)) return resolved;
+    *error = "cannot use preprocessing library " + configured;
+    return {};
+  }
+  if (const char* env = std::getenv("FACE_DS_PREPROCESS_LIB"); env && *env) {
+    if (usable(env, &resolved)) return resolved;
+    *error = "cannot use preprocessing library " + std::string(env) +
+             " from FACE_DS_PREPROCESS_LIB";
+    return {};
+  }
+  std::vector<std::filesystem::path> candidates;
+  std::error_code exe_ec;
+  const auto exe = std::filesystem::read_symlink("/proc/self/exe", exe_ec);
+  if (!exe_ec) {
+    candidates.push_back(exe.parent_path() / "libface_ds_preprocess.so");
+  }
+#ifdef FACE_DS_DEFAULT_PREPROCESS_LIB
+  candidates.emplace_back(FACE_DS_DEFAULT_PREPROCESS_LIB);
+#endif
+
+  for (const auto& candidate : candidates) {
+    if (usable(candidate, &resolved)) return resolved;
+  }
+  *error =
+      "cannot find libface_ds_preprocess.so; set Config::preprocess_lib_path "
+      "or FACE_DS_PREPROCESS_LIB";
+  return {};
+}
 
 float sigmoid(float x) {
   x = std::clamp(x, -60.0f, 60.0f);
@@ -224,7 +337,7 @@ bool write_detector_config(const std::filesystem::path& path,
 bool write_landmarker_config(const std::filesystem::path& path,
                              const std::filesystem::path& onnx,
                              const std::filesystem::path& engine, int gpu_id,
-                             std::string* error) {
+                             bool input_from_meta, std::string* error) {
   std::ostringstream os;
   os << "[property]\n"
      << "gpu-id=" << gpu_id << "\n"
@@ -240,13 +353,61 @@ bool write_landmarker_config(const std::filesystem::path& path,
      << "network-type=100\n"
      << "output-tensor-meta=1\n"
      << "network-input-order=1\n"
-     << "infer-dims=3;" << kLandmarkSize << ";" << kLandmarkSize << "\n"
+     << "infer-dims=3;" << kLandmarkSize << ";" << kLandmarkSize << "\n";
+  if (input_from_meta) {
+    // nvdspreprocess provides the exact NHWC float tensor; nvinfer must not
+    // run its own crop/normalization path.
+    os << "input-tensor-from-meta=1\n"
+       << "tensor-meta-pool-size=4\n";
+  } else {
+    os << "maintain-aspect-ratio=0\n"
+       << "symmetric-padding=0\n"
+       << "net-scale-factor=0.00392156862745098\n"
+       << "offsets=0;0;0\n"
+       << "input-object-min-width=1\n"
+       << "input-object-min-height=1\n";
+  }
+  return write_text_file(path, os.str(), error);
+}
+
+bool write_preprocess_config(const std::filesystem::path& path,
+                             const std::filesystem::path& custom_lib,
+                             const std::string& input_name, int gpu_id,
+                             std::string* error) {
+  std::ostringstream os;
+  os << "[property]\n"
+     << "enable=1\n"
+     << "unique-id=" << kPreprocessUniqueId << "\n"
+     << "gpu-id=" << gpu_id << "\n"
+     << "target-unique-ids=" << kLandmarkerUniqueId << "\n"
+     << "operate-on-gie-id=" << kDetectorUniqueId << "\n"
+     << "process-on-frame=0\n"
+     << "network-input-order=2\n"
+     << "network-input-shape=1;" << kLandmarkSize << ";" << kLandmarkSize
+     << ";3\n"
+     << "processing-width=" << kLandmarkProcessingSize << "\n"
+     << "processing-height=" << kLandmarkProcessingSize << "\n"
      << "maintain-aspect-ratio=0\n"
      << "symmetric-padding=0\n"
-     << "net-scale-factor=0.00392156862745098\n"
-     << "offsets=0;0;0\n"
-     << "input-object-min-width=1\n"
-     << "input-object-min-height=1\n";
+     << "scaling-buf-pool-size=6\n"
+     << "tensor-buf-pool-size=6\n"
+     << "network-color-format=0\n"
+     << "tensor-data-type=0\n"
+     << "tensor-name=" << input_name << "\n"
+     << "scaling-pool-memory-type=2\n"
+     << "scaling-pool-compute-hw=1\n"
+     << "scaling-filter=1\n"
+     << "custom-lib-path=" << custom_lib.string() << "\n"
+     << "custom-tensor-preparation-function=CustomTensorPreparation\n"
+     << "[user-configs]\n"
+     << "landmark-size=" << kLandmarkSize << "\n"
+     << "roi-scale=" << kRoiScale << "\n"
+     << "[group-0]\n"
+     << "src-ids=0\n"
+     << "operate-on-class-ids=0\n"
+     << "process-on-all-objects=1\n"
+     << "input-object-min-width=2\n"
+     << "input-object-min-height=2\n";
   return write_text_file(path, os.str(), error);
 }
 
@@ -282,6 +443,7 @@ struct FaceProcessor::Impl {
 
   GstElement* pipeline = nullptr;
   GstElement* detector = nullptr;
+  GstElement* preprocess = nullptr;
   GstElement* landmarker = nullptr;
   GstElement* sink = nullptr;
   GstPad* detector_src = nullptr;
@@ -309,6 +471,7 @@ struct FaceProcessor::Impl {
     Clock::time_point det_out;
     Clock::time_point decode_start;
     Clock::time_point decode_end;
+    Clock::time_point pre_in;
     Clock::time_point lmk_in;
     Clock::time_point lmk_out;
     Clock::time_point sink;
@@ -412,9 +575,11 @@ struct FaceProcessor::Impl {
 
       gst_element_set_state(pipeline, GST_STATE_NULL);
       if (detector) gst_object_unref(detector);
+      if (preprocess) gst_object_unref(preprocess);
       if (landmarker) gst_object_unref(landmarker);
       if (sink) gst_object_unref(sink);
       detector = nullptr;
+      preprocess = nullptr;
       landmarker = nullptr;
       sink = nullptr;
       gst_object_unref(pipeline);
@@ -478,7 +643,40 @@ struct FaceProcessor::Impl {
   }
 
   const NvDsInferTensorMeta* find_landmark_tensors(
-      NvDsFrameMeta* frame_meta, NvDsObjectMeta* object) const {
+      NvDsBatchMeta* batch_meta, NvDsFrameMeta* frame_meta,
+      NvDsObjectMeta* object) const {
+    // With input-tensor-from-meta, nvinfer attaches the landmarker output to
+    // the NvDsRoiMeta entry created by nvdspreprocess, not to the object.
+    if (config.rotate_landmarks && batch_meta) {
+      for (NvDsMetaList* item = batch_meta->batch_user_meta_list; item;
+           item = item->next) {
+        auto* user = static_cast<NvDsUserMeta*>(item->data);
+        if (user->base_meta.meta_type != NVDS_PREPROCESS_BATCH_META) continue;
+        auto* preprocess =
+            static_cast<const GstNvDsPreProcessBatchMeta*>(user->user_meta_data);
+        if (!preprocess) continue;
+        for (const auto& roi : preprocess->roi_vector) {
+          if (roi.object_meta != object &&
+              (!roi.frame_meta ||
+               roi.frame_meta->frame_num != frame_meta->frame_num)) {
+            continue;
+          }
+          for (NvDsMetaList* roi_item = roi.roi_user_meta_list; roi_item;
+               roi_item = roi_item->next) {
+            auto* roi_user = static_cast<NvDsUserMeta*>(roi_item->data);
+            if (roi_user->base_meta.meta_type != NVDSINFER_TENSOR_OUTPUT_META) {
+              continue;
+            }
+            auto* tensors = static_cast<const NvDsInferTensorMeta*>(
+                roi_user->user_meta_data);
+            if (tensors && tensors->unique_id == kLandmarkerUniqueId) {
+              return tensors;
+            }
+          }
+        }
+      }
+    }
+
     for (NvDsMetaList* item = object->obj_user_meta_list; item;
          item = item->next) {
       auto* user = static_cast<NvDsUserMeta*>(item->data);
@@ -570,33 +768,53 @@ struct FaceProcessor::Impl {
       meta.keypoints[2 * k + 1] = best->keypoints[2 * k + 1] * image_height;
     }
     if (meta.box[2] <= 0.0f || meta.box[3] <= 0.0f) return std::nullopt;
+
+    // MediaPipe DetectionsToRectsCalculator: 1.5x the detector box and a
+    // rotation from the eye keypoints (left eye 0, right eye 1).
+    const double dx = double(meta.keypoints[2]) - double(meta.keypoints[0]);
+    const double dy = double(meta.keypoints[3]) - double(meta.keypoints[1]);
+    double rotation = std::atan2(dy, dx);
+    rotation = std::remainder(rotation, 2.0 * kPi);
+    meta.roi.center_x = meta.box[0] + meta.box[2] * 0.5f;
+    meta.roi.center_y = meta.box[1] + meta.box[3] * 0.5f;
+    meta.roi.width = meta.box[2] * kRoiScale;
+    meta.roi.height = meta.box[3] * kRoiScale;
+    meta.roi.rotation = static_cast<float>(rotation);
     return meta;
   }
 
-  void add_face_metadata(NvDsBatchMeta* batch_meta, NvDsFrameMeta* frame_meta,
+  bool add_face_metadata(NvDsBatchMeta* batch_meta, NvDsFrameMeta* frame_meta,
                          const DetectionMeta& detection, int image_width,
                          int image_height) {
-    const float box_w = detection.box[2];
-    const float box_h = detection.box[3];
-    const float center_x = detection.box[0] + box_w / 2.0f;
-    const float center_y = detection.box[1] + box_h / 2.0f;
-
-    // Landmarker input: axis-aligned square around the detected face, 1.5x its
-    // longest side. nvinfer cannot crop past the surface, so the square is
-    // capped to the shorter frame dimension and slid inward at frame edges.
-    // Even integer bounds avoid nvinfer's implicit 2-pixel crop rounding from
-    // shifting the landmark projection.
-    float side = 1.5f * std::max(box_w, box_h);
-    side = std::max(side, 16.0f);
-    side = std::min(side, float(std::min(image_width, image_height)));
-    int square = static_cast<int>(std::floor(side * 0.5f)) * 2;
-    square = std::max(square, 2);
-    int left = static_cast<int>(std::lround(center_x - square * 0.5f));
-    int top = static_cast<int>(std::lround(center_y - square * 0.5f));
-    left = std::clamp(left, 0, image_width - square);
-    top = std::clamp(top, 0, image_height - square);
-    left &= ~1;
-    top &= ~1;
+    PixelRect bounds;
+    if (config.rotate_landmarks) {
+      // nvdspreprocess needs a valid axis-aligned object rectangle. It is the
+      // bounding rectangle of the rotated 1.5x ROI, clipped to the frame. The
+      // custom tensor preparation resamples the true rotated ROI from the
+      // resulting processing surface, so this rectangle only sets the
+      // intermediate resolution.
+      bounds = rotated_roi_bounds(detection.roi, image_width, image_height);
+      if (bounds.width < 2 || bounds.height < 2) return false;
+    } else {
+      // Legacy path: axis-aligned square of up to 1.5x the longest side.
+      const float box_w = detection.box[2];
+      const float box_h = detection.box[3];
+      const float center_x = detection.box[0] + box_w / 2.0f;
+      const float center_y = detection.box[1] + box_h / 2.0f;
+      float side = 1.5f * std::max(box_w, box_h);
+      side = std::max(side, 16.0f);
+      side = std::min(side, float(std::min(image_width, image_height)));
+      int square = static_cast<int>(std::floor(side * 0.5f)) * 2;
+      square = std::max(square, 2);
+      int left = static_cast<int>(std::lround(center_x - square * 0.5f));
+      int top = static_cast<int>(std::lround(center_y - square * 0.5f));
+      left = std::clamp(left, 0, image_width - square);
+      top = std::clamp(top, 0, image_height - square);
+      bounds.left = left & ~1;
+      bounds.top = top & ~1;
+      bounds.width = square;
+      bounds.height = square;
+    }
 
     NvDsObjectMeta* object = nvds_acquire_obj_meta_from_pool(batch_meta);
     if (!object) throw std::runtime_error("failed to allocate object metadata");
@@ -608,27 +826,43 @@ struct FaceProcessor::Impl {
     g_strlcpy(object->obj_label, "face", MAX_LABEL_SIZE);
 
     NvOSD_RectParams rect{};
-    rect.left = static_cast<float>(left);
-    rect.top = static_cast<float>(top);
-    rect.width = static_cast<float>(square);
-    rect.height = static_cast<float>(square);
+    rect.left = static_cast<float>(bounds.left);
+    rect.top = static_cast<float>(bounds.top);
+    rect.width = static_cast<float>(bounds.width);
+    rect.height = static_cast<float>(bounds.height);
+    rect.rotation_angle =
+        config.rotate_landmarks
+            ? static_cast<float>(detection.roi.rotation * 180.0 / kPi)
+            : 0.0f;
     rect.border_width = 0;
     object->rect_params = rect;
-    object->detector_bbox_info.org_bbox_coords.left = rect.left;
-    object->detector_bbox_info.org_bbox_coords.top = rect.top;
-    object->detector_bbox_info.org_bbox_coords.width = rect.width;
-    object->detector_bbox_info.org_bbox_coords.height = rect.height;
+
+    if (config.rotate_landmarks) {
+      // The custom preprocessing library reads the true detector box and the
+      // eye-line angle from these fields.
+      object->detector_bbox_info.org_bbox_coords.left = detection.box[0];
+      object->detector_bbox_info.org_bbox_coords.top = detection.box[1];
+      object->detector_bbox_info.org_bbox_coords.width = detection.box[2];
+      object->detector_bbox_info.org_bbox_coords.height = detection.box[3];
+    } else {
+      object->detector_bbox_info.org_bbox_coords.left = rect.left;
+      object->detector_bbox_info.org_bbox_coords.top = rect.top;
+      object->detector_bbox_info.org_bbox_coords.width = rect.width;
+      object->detector_bbox_info.org_bbox_coords.height = rect.height;
+    }
     object->tracker_bbox_info.org_bbox_coords.left = rect.left;
     object->tracker_bbox_info.org_bbox_coords.top = rect.top;
     object->tracker_bbox_info.org_bbox_coords.width = rect.width;
     object->tracker_bbox_info.org_bbox_coords.height = rect.height;
     nvds_add_obj_meta_to_frame(frame_meta, object, nullptr);
+    return true;
   }
 
-  Face decode_landmarks(NvDsFrameMeta* frame_meta, NvDsObjectMeta* object,
+  Face decode_landmarks(NvDsBatchMeta* batch_meta, NvDsFrameMeta* frame_meta,
+                        NvDsObjectMeta* object,
                         const DetectionMeta& detection) const {
     const NvDsInferTensorMeta* tensors =
-        find_landmark_tensors(frame_meta, object);
+        find_landmark_tensors(batch_meta, frame_meta, object);
     if (!tensors) {
       throw std::runtime_error(
           "landmarker attached no tensor metadata; check that the secondary "
@@ -680,14 +914,44 @@ struct FaceProcessor::Impl {
           {detection.keypoints[2 * k], detection.keypoints[2 * k + 1]});
     }
 
-    const NvOSD_RectParams& roi = object->rect_params;
     face.landmarks.resize(478);
-    for (int i = 0; i < 478; ++i) {
-      const float nx = raw[3 * i] / float(kLandmarkSize);
-      const float ny = raw[3 * i + 1] / float(kLandmarkSize);
-      const float nz = raw[3 * i + 2] / float(kLandmarkSize);
-      face.landmarks[i] = {roi.left + nx * roi.width, roi.top + ny * roi.height,
-                           nz * roi.width};
+    if (config.rotate_landmarks) {
+      // LandmarkLetterboxRemovalCalculator + LandmarkProjectionCalculator for
+      // the rotated 1.5x ROI. The landmarker tensor is a FIT-scaled 256x256
+      // image with zero padding when the ROI is not square.
+      const LandmarkRoi& roi = detection.roi;
+      const double rw = roi.width;
+      const double rh = roi.height;
+      const double scale =
+          std::min(double(kLandmarkSize) / rw, double(kLandmarkSize) / rh);
+      const double left = (kLandmarkSize - rw * scale) * 0.5;
+      const double top = (kLandmarkSize - rh * scale) * 0.5;
+      const double ln = left / kLandmarkSize;
+      const double tn = top / kLandmarkSize;
+      const double cs = std::cos(roi.rotation);
+      const double sn = std::sin(roi.rotation);
+      for (int i = 0; i < 478; ++i) {
+        double x = double(raw[3 * i]) / kLandmarkSize;
+        double y = double(raw[3 * i + 1]) / kLandmarkSize;
+        double z = double(raw[3 * i + 2]) / kLandmarkSize;
+        x = (x - ln) / (1.0 - 2.0 * ln);
+        y = (y - tn) / (1.0 - 2.0 * tn);
+        z = z / (1.0 - 2.0 * ln);
+        const double xu = x - 0.5;
+        const double yu = y - 0.5;
+        const double px = (cs * xu - sn * yu) * rw + roi.center_x;
+        const double py = (sn * xu + cs * yu) * rh + roi.center_y;
+        face.landmarks[i] = {float(px), float(py), float(z * rw)};
+      }
+    } else {
+      const NvOSD_RectParams& roi = object->rect_params;
+      for (int i = 0; i < 478; ++i) {
+        const float nx = raw[3 * i] / float(kLandmarkSize);
+        const float ny = raw[3 * i + 1] / float(kLandmarkSize);
+        const float nz = raw[3 * i + 2] / float(kLandmarkSize);
+        face.landmarks[i] = {roi.left + nx * roi.width,
+                             roi.top + ny * roi.height, nz * roi.width};
+      }
     }
     return face;
   }
@@ -730,7 +994,7 @@ struct FaceProcessor::Impl {
       result.error = "face metadata exists but the SGIE object is missing";
       return result;
     }
-    result.face = decode_landmarks(frame_meta, object, *detection);
+    result.face = decode_landmarks(batch_meta, frame_meta, object, *detection);
     return result;
   }
 
@@ -749,7 +1013,12 @@ struct FaceProcessor::Impl {
     timing.detector_ms = ms_between(entry->det_in, entry->det_out);
     timing.detection_ms = ms_between(entry->decode_start, entry->decode_end);
     timing.convert_ms = ms_between(entry->mux, entry->det_in);
-    timing.queue_ms = ms_between(entry->decode_end, entry->lmk_in);
+    if (config.rotate_landmarks) {
+      timing.queue_ms = ms_between(entry->decode_end, entry->pre_in);
+      timing.preprocess_ms = ms_between(entry->pre_in, entry->lmk_in);
+    } else {
+      timing.queue_ms = ms_between(entry->decode_end, entry->lmk_in);
+    }
     timing.landmarker_ms = ms_between(entry->lmk_in, entry->lmk_out);
     timing.tail_ms = ms_between(entry->lmk_out, entry->sink);
     timing.sink_wait_ms = ms_between(entry->sink, pull_done);
@@ -799,6 +1068,12 @@ struct FaceProcessor::Impl {
                                              gpointer data) {
     return static_cast<Impl*>(data)->mark_buffer_time(
         info, &TimingEntry::det_in);
+  }
+
+  static GstPadProbeReturn pre_sink_probe_cb(GstPad*, GstPadProbeInfo* info,
+                                             gpointer data) {
+    return static_cast<Impl*>(data)->mark_buffer_time(
+        info, &TimingEntry::pre_in);
   }
 
   static GstPadProbeReturn lmk_sink_probe_cb(GstPad*, GstPadProbeInfo* info,
@@ -868,8 +1143,8 @@ struct FaceProcessor::Impl {
                                ? static_cast<int>(frame_meta->pipeline_height)
                                : config.output_height;
         const auto detection = decode_detector(frame_meta, width, height);
-        if (detection) {
-          add_face_metadata(batch_meta, frame_meta, *detection, width, height);
+        if (detection &&
+            add_face_metadata(batch_meta, frame_meta, *detection, width, height)) {
           store_detection(frame_num, *detection);
         }
         timing_mark(frame_num, &TimingEntry::decode_end, Clock::now());
@@ -912,6 +1187,17 @@ struct FaceProcessor::Impl {
     if (config.gpu_id < 0) {
       last_error = "gpu_id must be non-negative";
       return false;
+    }
+    if (config.landmark_input_name.empty()) {
+      last_error = "landmark_input_name is empty";
+      return false;
+    }
+
+    std::filesystem::path preprocess_lib;
+    if (config.rotate_landmarks) {
+      preprocess_lib =
+          resolve_preprocess_lib(config.preprocess_lib_path, &last_error);
+      if (preprocess_lib.empty()) return false;
     }
 
     const bool far = config.detector == DetectorVariant::kFarRange;
@@ -977,6 +1263,7 @@ struct FaceProcessor::Impl {
     const auto labels = config_dir / "detector_labels.txt";
     const auto detector_config = config_dir / "face_detector.txt";
     const auto landmarker_config = config_dir / "face_landmarker.txt";
+    const auto preprocess_config = config_dir / "face_preprocess.txt";
     if (!write_text_file(labels, "face\n", &last_error)) {
       teardown();
       return false;
@@ -988,6 +1275,13 @@ struct FaceProcessor::Impl {
     }
     if (!write_landmarker_config(landmarker_config, landmarker_model,
                                  landmarker_engine, config.gpu_id,
+                                 config.rotate_landmarks, &last_error)) {
+      teardown();
+      return false;
+    }
+    if (config.rotate_landmarks &&
+        !write_preprocess_config(preprocess_config, preprocess_lib,
+                                 config.landmark_input_name, config.gpu_id,
                                  &last_error)) {
       teardown();
       return false;
@@ -1106,8 +1400,12 @@ struct FaceProcessor::Impl {
            << " ! "
            << "nvinfer name=det config-file-path=\"" << detector_config.string()
            << "\" ! "
-           << "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
-           << "nvinfer name=lmk config-file-path=\""
+           << "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! ";
+    if (config.rotate_landmarks) {
+      launch << "nvdspreprocess name=pre config-file=\""
+             << preprocess_config.string() << "\" ! ";
+    }
+    launch << "nvinfer name=lmk config-file-path=\""
            << landmarker_config.string() << "\" ! "
            << "appsink name=sink sync=false max-buffers=2 drop=false";
     g_free(uri);
@@ -1130,10 +1428,14 @@ struct FaceProcessor::Impl {
     }
 
     detector = gst_bin_get_by_name(GST_BIN(pipeline), "det");
+    if (config.rotate_landmarks) {
+      preprocess = gst_bin_get_by_name(GST_BIN(pipeline), "pre");
+    }
     landmarker = gst_bin_get_by_name(GST_BIN(pipeline), "lmk");
     sink = gst_bin_get_by_name(GST_BIN(pipeline), "sink");
-    if (!detector || !landmarker || !sink) {
-      last_error = "pipeline is missing nvinfer/appsink elements";
+    if (!detector || !landmarker || !sink ||
+        (config.rotate_landmarks && !preprocess)) {
+      last_error = "pipeline is missing nvinfer/nvdspreprocess/appsink elements";
       teardown();
       return false;
     }
@@ -1169,12 +1471,16 @@ struct FaceProcessor::Impl {
         teardown();
         return false;
       }
-      const bool attached =
+      bool attached =
           attach_timing_probe(mux, "src", &Impl::mux_probe_cb) &&
           attach_timing_probe(detector, "sink", &Impl::det_sink_probe_cb) &&
           attach_timing_probe(landmarker, "sink", &Impl::lmk_sink_probe_cb) &&
           attach_timing_probe(landmarker, "src", &Impl::lmk_src_probe_cb) &&
           attach_timing_probe(sink, "sink", &Impl::sink_probe_cb);
+      if (attached && config.rotate_landmarks) {
+        attached = attach_timing_probe(preprocess, "sink",
+                                       &Impl::pre_sink_probe_cb);
+      }
       gst_object_unref(mux);
       if (!attached) {
         teardown();

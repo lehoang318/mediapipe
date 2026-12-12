@@ -27,6 +27,34 @@ find_library(NVDS_META_LIB nvds_meta
   HINTS "${DS_ROOT}/lib" "${DS_ROOT}/lib64"
   REQUIRED)
 
+find_path(CUDA_INCLUDE_DIR cuda_runtime.h nvrtc.h
+  HINTS "/usr/local/cuda/include"
+        "/usr/local/cuda/targets/x86_64-linux/include"
+        "/usr/local/cuda-13.2/targets/x86_64-linux/include"
+  REQUIRED)
+find_library(NVRTC_LIB nvrtc
+  HINTS "/usr/local/cuda/lib64"
+        "/usr/local/cuda/targets/x86_64-linux/lib"
+  REQUIRED)
+find_library(CUDA_DRIVER_LIB cuda
+  HINTS "/usr/local/cuda/lib64/stubs"
+        "/usr/local/cuda/compat"
+        "/usr/local/cuda/lib64"
+  REQUIRED)
+
+add_library(face_ds_preprocess SHARED src/rotated_preprocess.cpp)
+target_compile_features(face_ds_preprocess PRIVATE cxx_std_17)
+target_include_directories(face_ds_preprocess PRIVATE
+  "${DS_INCLUDE_DIR}" "${CUDA_INCLUDE_DIR}")
+target_link_libraries(face_ds_preprocess PRIVATE
+  PkgConfig::GST
+  "${NVRTC_LIB}"
+  "${CUDA_DRIVER_LIB}")
+set_target_properties(face_ds_preprocess PROPERTIES
+  OUTPUT_NAME face_ds_preprocess
+  BUILD_RPATH "/usr/local/cuda/lib64;${DS_ROOT}/lib"
+  INSTALL_RPATH "/usr/local/cuda/lib64;${DS_ROOT}/lib")
+
 add_library(face_ds
   src/face_processor.cpp
   src/decode.cpp
@@ -39,12 +67,15 @@ target_include_directories(face_ds
 if(EXISTS "/usr/local/cuda/include")
   target_include_directories(face_ds PRIVATE "/usr/local/cuda/include")
 endif()
+target_compile_definitions(face_ds PRIVATE
+  FACE_DS_DEFAULT_PREPROCESS_LIB="${CMAKE_CURRENT_BINARY_DIR}/libface_ds_preprocess.so")
+add_dependencies(face_ds face_ds_preprocess)
 target_link_libraries(face_ds PUBLIC
   PkgConfig::GST
   "${NVDSGST_META_LIB}"
   "${NVDS_META_LIB}")
 
-set(FACE_DS_RPATH "${DS_ROOT}/lib" "${DS_ROOT}/lib/gst-plugins")
+set(FACE_DS_RPATH "${DS_ROOT}/lib" "${DS_ROOT}/lib/gst-plugins" "/usr/local/cuda/lib64")
 
 if(FACE_DS_BUILD_CLI)
   add_executable(face_ds_cli tools/face_ds_cli.cpp)

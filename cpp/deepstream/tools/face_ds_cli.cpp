@@ -20,7 +20,8 @@ void usage(const char* argv0) {
       << " --video PATH [--pretrained DIR] [--far] [--gpu-id N]\n"
       << "       [--output-width N] [--output-height N] [--max-frames N]\n"
       << "       [--min-score F] [--nms-iou F] [--json PATH] [--verbose]\n"
-      << "       [--timing] [--warmup N]\n"
+      << "       [--timing] [--warmup N] [--no-rotate]\n"
+      << "       [--preprocess-lib PATH]\n"
       << "  --video PATH        input video file (DeepStream decodes it)\n"
       << "  --pretrained DIR    directory with ONNX models (default pretrained)\n"
       << "  --far               use the far-range detector\n"
@@ -34,7 +35,9 @@ void usage(const char* argv0) {
       << "  --verbose           print every frame\n"
       << "  --timing            collect per-stage frame timings and print a\n"
       << "                      latency summary at the end\n"
-      << "  --warmup N          exclude the first N frames from timing stats\n";
+      << "  --warmup N          exclude the first N frames from timing stats\n"
+      << "  --no-rotate         use the axis-aligned square landmark crop\n"
+      << "  --preprocess-lib P  path to libface_ds_preprocess.so\n";
 }
 
 std::string json_escape(const std::string& value) {
@@ -86,6 +89,7 @@ void write_timing_json(std::ostream& out, const face_ds::FrameTiming& timing) {
       << ",\"detection_ms\":" << timing.detection_ms
       << ",\"convert_ms\":" << timing.convert_ms
       << ",\"queue_ms\":" << timing.queue_ms
+      << ",\"preprocess_ms\":" << timing.preprocess_ms
       << ",\"landmarker_ms\":" << timing.landmarker_ms
       << ",\"tail_ms\":" << timing.tail_ms
       << ",\"sink_wait_ms\":" << timing.sink_wait_ms
@@ -181,6 +185,7 @@ void print_timing_table(
   print_timing_row("detection", samples, &face_ds::FrameTiming::detection_ms);
   print_timing_row("convert", samples, &face_ds::FrameTiming::convert_ms);
   print_timing_row("queue", samples, &face_ds::FrameTiming::queue_ms);
+  print_timing_row("preprocess", samples, &face_ds::FrameTiming::preprocess_ms);
   print_timing_row("landmarker", samples, &face_ds::FrameTiming::landmarker_ms);
   print_timing_row("tail", samples, &face_ds::FrameTiming::tail_ms);
   print_timing_row("sink_wait", samples, &face_ds::FrameTiming::sink_wait_ms);
@@ -229,6 +234,10 @@ int main(int argc, char** argv) {
       config.collect_timing = true;
     } else if (arg == "--warmup") {
       warmup_frames = std::stol(value("--warmup"));
+    } else if (arg == "--no-rotate") {
+      config.rotate_landmarks = false;
+    } else if (arg == "--preprocess-lib") {
+      config.preprocess_lib_path = value("--preprocess-lib");
     } else if (arg == "--verbose") {
       verbose = true;
     } else if (arg == "-h" || arg == "--help") {
@@ -351,7 +360,7 @@ int main(int argc, char** argv) {
       std::cout << "  timing: total=" << std::setprecision(3) << t.total_ms
                 << " det=" << t.detector_ms << " decode=" << t.detection_ms
                 << " conv=" << t.convert_ms << " queue=" << t.queue_ms
-                << " lmk=" << t.landmarker_ms
+                << " pre=" << t.preprocess_ms << " lmk=" << t.landmarker_ms
                 << " tail=" << t.tail_ms << " sink=" << t.sink_wait_ms
                 << " parse=" << t.parse_ms << " process=" << t.process_ms
                 << " ms\n";
