@@ -20,6 +20,7 @@ faceframework/           the library (engine, pipeline, overlay, sources, app)
 tools/                   model bootstrap + verification scripts
 pretrained/              downloaded tflite + converted onnx models (generated)
 cpp/                     C/C++ port (reference implementation)
+cpp/deepstream/          DeepStream C++ library + video CLI
 ```
 
 ## Install
@@ -146,6 +147,21 @@ Thresholds are configurable via `--min-score`/`--nms-iou`; use `--cpu` to
 force the CPU provider, `--no-display` for headless benchmarking and
 `--max-frames N` to stop after N frames — the run then ends with per-stage
 latency histograms and a summary.
+
+### DeepStream C++ library
+
+`cpp/deepstream/` adds a video-backed C++17 library that runs both ONNX models
+through DeepStream `nvinfer`: `init()`, `process()` (next decoded frame), and
+`deinit()`. It returns the largest face's detector box, six detector keypoints,
+478 landmarks, detector score and landmark presence score. The landmark crop is
+axis-aligned and square (up to 1.5x the longest face side, clipped to the
+frame), so there is no rotated affine warp; the crop is only resized to the
+model input. Build/run instructions and the API example are in
+[`cpp/deepstream/README.md`](cpp/deepstream/README.md).
+
+The DeepStream SDK, GStreamer development files and TensorRT are required to
+build this library; the host setup above does not provide them. Use the
+`faceframework-ds` container as described in the library README.
 
 ## Dependencies
 

@@ -10,8 +10,9 @@ __pycache__/
 # Generated models (tflite + onnx + task bundle)
 pretrained/
 
-# C++ build tree
+# C++ build trees
 cpp/build/
+cpp/deepstream/build*/
 
 # Editors / OS
 .vscode/

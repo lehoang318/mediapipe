@@ -1,0 +1,113 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace face_ds {
+
+enum class DetectorVariant {
+  kNearRange,  // blaze_face_short_range.onnx, 128x128, 896 anchors
+  kFarRange,   // blaze_face_full_range.onnx, 192x192, 2304 anchors
+};
+
+struct Config {
+  // Video file decoded by DeepStream.
+  std::string video_path;
+  // Directory containing the ONNX models from the repository's pretrained/.
+  // Relative paths resolve from the current working directory.
+  std::string pretrained_dir = "pretrained";
+  DetectorVariant detector = DetectorVariant::kNearRange;
+  float min_score = 0.7f;
+  float nms_iou = 0.5f;
+  // Applied to the decoder, converters, mux and both inference elements.
+  int gpu_id = 0;
+  // Parent directory for per-instance generated nvinfer configs. Empty ->
+  // <pretrained>/deepstream/cpp.
+  std::string runtime_dir;
+  // Frames are scaled to this size by nvstreammux; coordinates are in this
+  // space. The default matches the 720p input this library is built for.
+  int output_width = 1280;
+  int output_height = 720;
+  // process() fails if the pipeline produces neither a frame nor an error for
+  // this long.
+  int stall_timeout_ms = 30000;
+};
+
+struct Point2f {
+  float x = 0.0f;
+  float y = 0.0f;
+};
+
+struct Landmark {
+  // Full-frame pixel coordinates. z uses the same scale as x/y and is relative
+  // to the face crop, matching the existing Python/C++ pipelines.
+  float x = 0.0f;
+  float y = 0.0f;
+  float z = 0.0f;
+};
+
+struct Face {
+  float score = 0.0f;     // detector confidence
+  float presence = 0.0f;  // sigmoid of the landmarker presence logit
+  // x, y, width, height in output-frame pixels. This is the detector box, not
+  // the expanded crop sent to the landmarker. That crop is an axis-aligned
+  // square of up to 1.5x the longest box side, clipped to the frame.
+  std::array<float, 4> box{0.0f, 0.0f, 0.0f, 0.0f};
+  // Detector keypoints (left eye, right eye, nose, mouth, left ear, right ear),
+  // in output-frame pixels.
+  std::vector<Point2f> keypoints;
+  std::vector<Landmark> landmarks;  // 478 points
+};
+
+enum class Status {
+  kOk,          // a frame was processed; face is empty when none was found
+  kEndOfStream,  // the video ended
+  kError        // pipeline/inference failed; error is set
+};
+
+struct Result {
+  Status status = Status::kOk;
+  std::optional<Face> face;
+  std::uint64_t frame_index = 0;  // source frame number (0-based)
+  std::string error;              // set only when status is kError
+
+  bool ok() const { return status != Status::kError; }
+};
+
+// Video-backed DeepStream face pipeline. `process()` returns one result per
+// decoded frame, in order, until kEndOfStream. init/process/deinit are not
+// thread-safe; call them from one thread.
+class FaceProcessor {
+ public:
+  FaceProcessor();
+  ~FaceProcessor();
+
+  FaceProcessor(const FaceProcessor&) = delete;
+  FaceProcessor& operator=(const FaceProcessor&) = delete;
+
+  // Validates the models, writes the generated nvinfer configs, builds the
+  // pipeline, and starts decoding. The first run may build TensorRT engines.
+  bool init(const Config& config);
+  bool init(const std::string& video_path, DetectorVariant detector);
+
+  // Returns the next frame result, or an end-of-stream result. On a pipeline
+  // failure the returned result has a non-empty error.
+  Result process();
+
+  // Stops the pipeline and releases all resources. Safe to call repeatedly.
+  void deinit();
+
+  bool initialized() const;
+  // Error from the most recent failed init(); process() errors are in Result.
+  const std::string& last_error() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace face_ds
