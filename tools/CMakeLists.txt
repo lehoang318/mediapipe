@@ -1,7 +1,7 @@
 # CLI tools and shared rendering. The Python model tools in this directory
 # (download_models.py, convert_to_onnx.py, verify_parity.py) are untouched
-# by CMake. Statistics/warm-up protocols live in eval/ (iteration 2), never
-# in the backend libraries or here beyond simple CLI summaries.
+# by CMake. Timing summaries use the bounded face::eval_fifo collector from
+# eval/ (1024-record FIFOs); unbounded per-frame statistics live nowhere.
 
 if(FACE_BUILD_ORT OR FACE_BUILD_GTK)
   # Shared annotation rendering (face::Face based). Used by the GTK example
@@ -17,7 +17,7 @@ endif()
 
 if(FACE_BUILD_ORT)
   add_executable(face_ort_cli face_ort_cli.cpp)
-  target_link_libraries(face_ort_cli PRIVATE face::ort)
+  target_link_libraries(face_ort_cli PRIVATE face::ort face::eval_fifo)
   target_include_directories(face_ort_cli PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}" "${ORT_INCLUDE_DIR}")
   # Let the loader find the ~/.local shared objects at run time.
@@ -33,7 +33,7 @@ endif()
 
 if(FACE_BUILD_DS_RESOLVED)
   add_executable(face_ds_cli face_ds_cli.cpp)
-  target_link_libraries(face_ds_cli PRIVATE face::ds)
+  target_link_libraries(face_ds_cli PRIVATE face::ds face::eval_fifo)
   target_include_directories(face_ds_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   set(FACE_DS_CLI_RPATH
       "${DS_ROOT}/lib" "${DS_ROOT}/lib/gst-plugins" "/usr/local/cuda/lib64")

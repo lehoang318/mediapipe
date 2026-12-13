@@ -91,11 +91,12 @@ endif()
 if(FACE_BUILD_DS_RESOLVED)
   add_subdirectory(deepstream)
 endif()
+# eval/ configures unconditionally: face::eval_fifo (header-only) is shared
+# with the CLI tools. The evaluation runners themselves are built with
+# -DFACE_BUILD_EVAL=ON.
+add_subdirectory(eval)
 if(FACE_BUILD_TOOLS)
   add_subdirectory(tools)
-endif()
-if(FACE_BUILD_EVAL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/eval/CMakeLists.txt")
-  add_subdirectory(eval)
 endif()
 if(FACE_BUILD_GTK AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/gtk/CMakeLists.txt")

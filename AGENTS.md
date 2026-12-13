@@ -20,7 +20,7 @@ manual; this file is the agent cheat sheet.
   `Config` contract, the JSON config parser (vendored nlohmann/json under
   `third_party/`) and the shared SSD anchor math (`common/src/anchors.cpp`).
   Both backends link it. Statistics/warm-up/sample storage stay OUT of the
-  backend libraries (they belong to `eval/`, a later iteration).
+  backend libraries: `eval/` owns the bounded collector (`face::eval_fifo`).
 - `onnxruntime/` (`face::ort`, `FaceOrt`) mirrors the Python algorithm: video
   or camera source, `init()/process()/configure()/request_stop()/deinit()`,
   tri-state stage timings, optional owned BGR frame delivery. Its decode math
@@ -49,8 +49,16 @@ manual; this file is the agent cheat sheet.
   `render.{h,cpp}` annotation code, the parity tooling and the Python model
   scripts. `tests/` holds deterministic fixtures, parity baselines and the
   installed-tree consumers. `container/` wraps host (ORT) and container (DS)
-  builds/runs. `eval/` and `examples/gtk/` are later iterations (root CMake
-  options `FACE_BUILD_EVAL`/`FACE_BUILD_GTK` are prepared).
+  builds/runs. The CLIs print bounded timing summaries through
+  `face::eval_fifo` (the retired `tools/cli_stats.h` was replaced by it).
+- `eval/` is the four-way evaluation (iteration 2): `run.py` orchestrates
+  `py_mp` (MediaPipe reference, `.venv-eval`), `py_ort`, `cpp_ort`
+  (`eval_runner_ort`) and `cpp_ds` (`eval_runner_ds`, via
+  `container/run.sh --cli`); `collector.py`/`framehash.py` mirror the C++
+  `face_eval` headers bit-for-bit; `alignment.py` + `metrics.py` + `report.py`
+  produce `runs/<run_id>/summary.{json,md}`. `eval/selftest.py` covers the
+  alignment/metrics logic with synthetic frames. `examples/gtk/` is the
+  remaining later iteration (`FACE_BUILD_GTK` is prepared).
 
 ## Commands
 
@@ -90,6 +98,13 @@ python3 tools/check_config_parity.py              # Python vs C++ config
 # installed consumers (DS one inside the container, see tests/consumer/)
 cmake -S tests/consumer -B tests/consumer/build \
   -DCMAKE_PREFIX_PATH="$PWD/build/install" -DFACE_CONSUMER_DS=OFF
+
+# four-way evaluation (runners built by container/build.sh, which passes
+# -DFACE_BUILD_EVAL=ON; the orchestrator needs the repo .venv for cv2)
+python3 -m venv .venv-eval && .venv-eval/bin/pip install mediapipe opencv-python-headless
+.venv/bin/python -m eval.run --config eval/configs/eval.json --video clip.mp4 \
+    --approaches py_mp,py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
+.venv/bin/python -m eval.selftest                 # synthetic alignment/metrics checks
 ```
 
 - `pretrained/` is generated and gitignored. `main.py` auto-downloads and
@@ -115,7 +130,9 @@ cmake -S tests/consumer -B tests/consumer/build \
   (`tests/baselines/noise_floor.json`).
 - There is no pytest/lint/typecheck/CI on `main`. `tests/` holds fixtures,
   baselines and consumer programs (plus a stale ignored `.pyc`); the consumers
-  are ad-hoc binaries, not a test suite. Do not invent test commands.
+  are ad-hoc binaries, not a test suite. The one scripted check is
+  `eval/selftest.py` (synthetic alignment/metrics/collector logic, run with
+  the repo `.venv`). Do not invent other test commands.
 - TSan: the sanitizer-instrumented ORT stress binary is unstable in this
   environment ("unexpected memory mapping" FATALs); the unsanitized stress
   build (`tests/consumer/tsan_configure.cpp`) is the reliable check.
@@ -194,3 +211,31 @@ cmake -S tests/consumer -B tests/consumer/build \
   upstream backpressure). Use Nsight Systems for kernel-level profiling.
 - Files created inside the container are root-owned; the host user cannot
   delete them. Remove them with `docker run --rm -v $PWD:$PWD <image> rm ...`.
+  This also applies to `runs/<run_id>/` artifacts written by `cpp_ds` runs:
+  the orchestrator merges the verify manifests over root-owned files via
+  atomic rename (works because the run directory is host-owned); a plain
+  in-place rewrite would fail with EACCES.
+- Evaluation contract details (`eval/`): the four approaches are named
+  `py_mp`/`py_ort`/`cpp_ort`/`cpp_ds` (`mp` is an orchestrator alias); each
+  runner writes `<approach>.jsonl` + `<approach>.frames.jsonl` +
+  `<approach>.timing.json` into `--out-dir` and buffers accuracy lines in
+  memory so serialization stays out of the steady wall span. The accuracy
+  JSONL carries NO timing fields (the 1024-record FIFO cap is never
+  bypassed). `--verify-frames` is a separate re-run per approach (timing
+  off, fingerprints on); the C++ runners additionally re-hash the previous
+  frame after the next `process()` to prove the delivery contract
+  (`buffer_stable`; the last frame has none by design). The orchestrator
+  counts true/false/absent in the merge stats and the report flags a
+  `false` as a contract violation. `face_eval` headers
+  are reused by the CLIs, so keep `eval/` configured unconditionally in the
+  root CMake even with `FACE_BUILD_EVAL=OFF`. MediaPipe timestamps are forced
+  strictly increasing for the task API; the manifest keeps the source-faithful
+  `pts_ns` and the header reports the basis (`pts_source`).
+- The C++/Python frame fingerprints (`eval/include/face_eval/frame_hash.hpp`
+  vs `eval/framehash.py`) must stay bit-identical (integer gray weights,
+  9x8 block means, dHash bit i = row*8+col at position 63-i); a change on
+  one side silently invalidates `--verify-frames` comparisons. The C++ side
+  must step 4 bytes per pixel for RGBA/BGRA (DeepStream delivers RGBA) and 3
+  for RGB/BGR; stepping by 3 on an RGBA buffer reads overlapping triples and
+  yields a plausible but wrong fingerprint. `--verify-frames` now compares
+  every paired frame with fingerprints, not only the fallback pairs.

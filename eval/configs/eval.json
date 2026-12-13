@@ -1,0 +1,44 @@
+{
+  "shared_config": "config.json",
+  "runs_dir": "runs",
+  "run_timeout_s": 3600,
+
+  "environments": {
+    "py_mp": {
+      "python": ".venv-eval/bin/python",
+      "module": "eval.runners.mediapipe"
+    },
+    "py_ort": {
+      "python": ".venv/bin/python",
+      "module": "eval.runners.ort"
+    },
+    "cpp_ort": {
+      "binary": "build/install/bin/eval_runner_ort"
+    },
+    "cpp_ds": {
+      "command": [
+        "container/run.sh",
+        "--backend", "ds",
+        "--cli", "build/install/bin/eval_runner_ds"
+      ]
+    }
+  },
+
+  "alignment": {
+    "pts_offset_ns": 0,
+    "pts_tolerance_ns": null,
+    "gap_factor": 1.5
+  },
+
+  "matching": {
+    "landmark_box_iou": 0.3,
+    "centroid_factor": 0.25,
+    "interocular_landmarks": [33, 263]
+  },
+
+  "verify_frames": {
+    "hamming_max": 10,
+    "mean_rgb_max": 12.0,
+    "hist_l1_max": 0.10
+  }
+}

@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-eval/
 .pipcache/
 .pytest_cache/
 .mypy_cache/
@@ -15,6 +16,10 @@ build/
 build-ds/
 tests/consumer/build*/
 tests/fixtures/clips/
+
+# Evaluation runs (eval.run outputs; DeepStream runs write root-owned files,
+# remove with: docker run --rm -v $PWD:$PWD faceframework-ds:latest rm -rf runs)
+runs/
 
 # Editors / OS
 .vscode/

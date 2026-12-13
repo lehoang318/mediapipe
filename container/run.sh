@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
 # Run a video through one backend (headless).
 #
-#   container/run.sh --backend ort|ds --video PATH [extra face_*_cli args...]
+#   container/run.sh --backend ort|ds --video PATH [--cli PATH] [extra args...]
 #
-# Extra arguments are forwarded to the backend CLI (e.g. --timing,
+# Extra arguments are forwarded to the backend binary (e.g. --timing,
 # --deliver-frames, --json PATH, --max-frames N). ORT runs the installed
 # host binary; DS runs the installed binary inside faceframework-ds:latest
-# with --gpus all.
+# with --gpus all. --cli selects a different installed binary (default
+# bin/face_ort_cli / bin/face_ds_cli); the evaluation orchestrator uses
+# --cli bin/eval_runner_ds.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${FACE_DS_IMAGE:-faceframework-ds:latest}"
 BACKEND=""
 VIDEO=""
+CLI_OVERRIDE=""
 EXTRA=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --backend) BACKEND="$2"; shift 2 ;;
     --video)   VIDEO="$2"; shift 2 ;;
+    --cli)     CLI_OVERRIDE="$2"; shift 2 ;;
     -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *)         EXTRA+=("$1"); shift ;;
   esac
@@ -40,7 +44,8 @@ fi
 VIDEO="$(cd "$(dirname "$VIDEO")" && pwd)/$(basename "$VIDEO")"
 
 if [[ "$BACKEND" == "ort" ]]; then
-  CLI="$REPO_ROOT/build/install/bin/face_ort_cli"
+  CLI="${CLI_OVERRIDE:-$REPO_ROOT/build/install/bin/face_ort_cli}"
+  [[ "$CLI" != /* ]] && CLI="$REPO_ROOT/$CLI"
   if [[ ! -x "$CLI" ]]; then
     echo "error: $CLI not found; run container/build.sh --backend ort first" >&2
     exit 1
@@ -53,7 +58,8 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "error: image $IMAGE not found locally" >&2
   exit 1
 fi
-CLI="$REPO_ROOT/build/install/bin/face_ds_cli"
+CLI="${CLI_OVERRIDE:-$REPO_ROOT/build/install/bin/face_ds_cli}"
+[[ "$CLI" != /* ]] && CLI="$REPO_ROOT/$CLI"
 if [[ ! -f "$CLI" ]]; then
   echo "error: $CLI not found; run container/build.sh --backend ds first" >&2
   exit 1

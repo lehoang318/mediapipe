@@ -3,12 +3,13 @@
 #
 #   container/build.sh [--backend ort|ds|all] [--clean]
 #
-#   ort  host build:    face::common + face::ort + face_ort_cli
-#                       (OpenCV and ONNX Runtime from ~/.local)
-#   ds   container:     face::common + face::ds + face_ds_cli inside
-#                       faceframework-ds:latest with --gpus all. The image
-#                       must exist locally; this repo has no Dockerfile for
-#                       the base image.
+#   ort  host build:    face::common + face::ort + face_ort_cli + the
+#                       evaluation runners (OpenCV and ONNX Runtime from
+#                       ~/.local; -DFACE_BUILD_EVAL=ON)
+#   ds   container:     face::common + face::ds + face_ds_cli + the
+#                       evaluation runners inside faceframework-ds:latest with
+#                       --gpus all. The image must exist locally; this repo
+#                       has no Dockerfile for the base image.
 #
 # Install staging is project-local: build/install (shared by both backends).
 # DeepStream artifacts build into build-ds/ (gitignored).
@@ -23,7 +24,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --backend) BACKEND="$2"; shift 2 ;;
     --clean)   CLEAN=1; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "error: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -51,7 +52,7 @@ build_ort() {
   echo "== building ONNX Runtime backend (host) =="
   if [[ $CLEAN -eq 1 ]]; then clean_dir "$REPO_ROOT/build"; fi
   cmake -S "$REPO_ROOT" -B "$REPO_ROOT/build" \
-        -DFACE_BUILD_DS=OFF -DCMAKE_BUILD_TYPE=Release
+        -DFACE_BUILD_DS=OFF -DFACE_BUILD_EVAL=ON -DCMAKE_BUILD_TYPE=Release
   cmake --build "$REPO_ROOT/build" -j
   cmake --install "$REPO_ROOT/build" --prefix "$REPO_ROOT/build/install"
   echo "== ORT backend installed to build/install =="
@@ -75,7 +76,7 @@ build_ds() {
       set -euo pipefail
       $clean_flag
       cmake -S . -B build-ds -DFACE_BUILD_ORT=OFF -DFACE_BUILD_DS=ON \\
-            -DCMAKE_BUILD_TYPE=Release
+            -DFACE_BUILD_EVAL=ON -DCMAKE_BUILD_TYPE=Release
       cmake --build build-ds -j
       cmake --install build-ds --prefix \"\$PWD/build/install\"
     "

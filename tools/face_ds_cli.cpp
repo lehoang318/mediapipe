@@ -7,10 +7,10 @@
 #include <face/config.hpp>
 #include <face/face.hpp>
 #include <face_ds/face_ds.hpp>
+#include <face_eval/fifo.hpp>
 
 #include "baseline_meta.h"
 #include "baseline_record.h"
-#include "cli_stats.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -223,7 +223,10 @@ int main(int argc, char** argv) {
   }
 
   const auto run_start = std::chrono::steady_clock::now();
-  cli_stats::RunTimingSamples timing_samples;
+  // Bounded collector (1024-record FIFO per phase); the CLI has no warm-up
+  // phase, so every frame lands in the steady window.
+  face_eval::Collector collector;
+  collector.begin_phase(face_eval::Phase::kSteady);
   long frames = 0, faces = 0;
   bool wrote_record = false;
   int exit_code = 0;
@@ -242,7 +245,7 @@ int main(int argc, char** argv) {
       break;
     }
     ++frames;
-    cli_stats::collect(timing_samples, result.timing);
+    collector.add(result.timing, result.frame_index);
     if (result.face) ++faces;
     if (json) {
       if (wrote_record) json << ",";
@@ -271,7 +274,7 @@ int main(int argc, char** argv) {
   }
   std::cout << "\n";
   if (config.runtime.timing) {
-    cli_stats::print_timing_table(timing_samples);
+    face_eval::write_timing_table(std::cout, collector.summary());
   }
   std::cout << "frame state map: entries " << state_stats.entries
             << ", evictions " << state_stats.evictions << ", cap trims "
