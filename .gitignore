@@ -11,8 +11,10 @@ __pycache__/
 pretrained/
 
 # C++ build trees
-cpp/build/
-cpp/deepstream/build*/
+build/
+build-ds/
+tests/consumer/build*/
+tests/fixtures/clips/
 
 # Editors / OS
 .vscode/

@@ -1,0 +1,16 @@
+# Generated from cmake/face_commonConfig.cmake.in — do not edit.
+# Package config for face::common: the shared result/timing/config types,
+# the JSON config parser and the shared SSD anchor math. Relocatable: the
+# library path is relative to this file's directory.
+if(NOT FACE_COMMON_CONFIG_INCLUDED)
+set(FACE_COMMON_CONFIG_INCLUDED TRUE)
+
+if(NOT TARGET face_common)
+  add_library(face_common STATIC IMPORTED)
+  set_target_properties(face_common PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_CURRENT_LIST_DIR}/../../libface_common.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/../../../include")
+  add_library(face::common ALIAS face_common)
+endif()
+
+endif()

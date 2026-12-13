@@ -1,0 +1,22 @@
+# Generated from cmake/face_ortConfig.cmake.in — do not edit.
+# Package config for face::ort (ONNX Runtime backend). External dependency
+# paths (OpenCV, ONNX Runtime) are absolute; they are fixed per environment.
+if(NOT FACE_ORT_CONFIG_INCLUDED)
+set(FACE_ORT_CONFIG_INCLUDED TRUE)
+
+include("${CMAKE_CURRENT_LIST_DIR}/../face_common/face_commonConfig.cmake")
+
+if(NOT TARGET face_ort)
+  add_library(face_ort STATIC IMPORTED)
+  set_target_properties(face_ort PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_CURRENT_LIST_DIR}/../../libface_ort.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/../../../include"
+    INTERFACE_LINK_LIBRARIES "face_common;@FACE_ORT_INTERFACE_LIBS@")
+  add_library(face::ort ALIAS face_ort)
+endif()
+
+# Runtime library directories (rpath) for consumers of the static backend:
+# OpenCV and ONNX Runtime live at fixed per-environment paths.
+set(FACE_ORT_RUNTIME_DIRS "@FACE_ORT_LIBRARY_DIRS@")
+
+endif()

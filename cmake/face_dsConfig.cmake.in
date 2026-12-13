@@ -1,0 +1,36 @@
+# Generated from cmake/face_dsConfig.cmake.in — do not edit.
+# Package config for face::ds (DeepStream backend). GStreamer is re-found
+# with pkg-config (the DeepStream image provides it); DeepStream metadata
+# libraries are absolute. Relocatable prefix; fixed SDK paths.
+if(NOT FACE_DS_CONFIG_INCLUDED)
+set(FACE_DS_CONFIG_INCLUDED TRUE)
+
+include("${CMAKE_CURRENT_LIST_DIR}/../face_common/face_commonConfig.cmake")
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FACE_DS_GST REQUIRED IMPORTED_TARGET
+  gstreamer-1.0
+  gstreamer-app-1.0
+  gstreamer-video-1.0)
+
+if(NOT TARGET face_ds)
+  add_library(face_ds @FACE_DS_LIB_TYPE@ IMPORTED)
+  set_target_properties(face_ds PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_CURRENT_LIST_DIR}/../../@FACE_DS_LIB_FILE@"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/../../../include"
+    INTERFACE_LINK_LIBRARIES
+      "face_common;PkgConfig::FACE_DS_GST;@NVDSGST_META_LIB@;@NVDS_META_LIB@;dl")
+  add_library(face::ds ALIAS face_ds)
+endif()
+
+# Runtime library directories (rpath) for consumers: DeepStream/GStreamer
+# paths plus this prefix's lib directory (libface_ds.so is a shared library).
+set(FACE_DS_RUNTIME_DIRS
+    "@FACE_DS_LIBRARY_DIRS@"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../lib")
+
+# Plugin discovery note: an installed shared face_ds locates
+# libface_ds_preprocess.so next to itself under ${libdir}/face_ds via dladdr.
+# A static face_ds consumer must set deepstream.preprocess_lib_path or
+# FACE_DS_PREPROCESS_LIB; it cannot discover an installed plugin.
+endif()

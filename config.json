@@ -1,16 +1,47 @@
 {
   "pretrained_dir": "pretrained",
-  "video": {
-    "fallback_fps": 30.0
+  "models": {
+    "detector_near": "blaze_face_short_range.onnx",
+    "detector_far": "blaze_face_full_range.onnx",
+    "landmarker": "face_landmarks_detector.onnx",
+    "face_landmarker_task": "face_landmarker.task"
   },
-  "camera": {
-    "fps": 30.0
+  "detector": {
+    "variant": "near"
   },
   "face": {
     "min_score": 0.7,
-    "nms_iou": 0.5
+    "nms_iou": 0.5,
+    "min_detection_confidence": null,
+    "min_face_presence_confidence": 0.5,
+    "min_tracking_confidence": 0.5
+  },
+  "source": {
+    "video": null,
+    "camera": null,
+    "fallback_fps": 30.0,
+    "camera_fps": 30.0,
+    "pace": false
+  },
+  "runtime": {
+    "gpu_id": 0,
+    "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    "timing": false,
+    "debug_timing": false,
+    "deliver_frames": false
+  },
+  "deepstream": {
+    "output_width": 1280,
+    "output_height": 720,
+    "rotate_landmarks": true,
+    "preprocess_lib_path": "",
+    "stall_timeout_ms": 30000,
+    "inflight_max_age_frames": 64,
+    "inflight_max_entries": 256
   },
   "display": {
-    "window": "face_framework (q quit | space pause)"
-  }
+    "window": "face_framework"
+  },
+  "eval": {},
+  "gtk": {}
 }

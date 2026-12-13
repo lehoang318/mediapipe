@@ -14,14 +14,22 @@ Model files under `pretrained/` are generated from the official MediaPipe model 
 ## Layout
 
 ```
-main.py                  entry point (video / camera / --far)
-config.json              runtime config (model dir, fps, thresholds, window)
-faceframework/           the library (engine, pipeline, overlay, sources, app)
-tools/                   model bootstrap + verification scripts
+main.py                  Python display app entry point (video / camera / --far)
+config.json              shared runtime config (models, thresholds, source, runtime)
+faceframework/           Python library (pipeline, overlay, sources, app, config)
+common/                  face::common — shared result/timing/config types + parser
+onnxruntime/             face::ort — ONNX Runtime backend library + face_ort_cli
+deepstream/              face::ds — DeepStream backend library + face_ds_cli
+tools/                   C++ CLIs, shared rendering, parity tools; Python model scripts
+third_party/nlohmann/    vendored JSON parser (MIT, pinned v3.11.3)
+container/               build/run scripts (ORT on host, DS in the container image)
+tests/                   deterministic fixtures, parity baselines, installed consumers
 pretrained/              downloaded tflite + converted onnx models (generated)
-cpp/                     C/C++ port (reference implementation)
-cpp/deepstream/          DeepStream C++ library + video CLI
 ```
+
+The evaluation runners (`eval/`) and the GTK example (`examples/gtk/`) are
+planned follow-up iterations; the root CMake options `FACE_BUILD_EVAL` and
+`FACE_BUILD_GTK` are prepared for them.
 
 ## Install
 
@@ -109,59 +117,91 @@ TensorFlow; the other two need the dev dependencies
 The steps are independent commands; `python main.py` runs download +
 conversion automatically on first run when ONNX files are missing.
 
-## C++ port
+## C++ libraries
 
-`cpp/` is a C++17 port of the display app (`main.py` + `faceframework`): it
-detects the biggest face with score >= the threshold, extracts the 478
-landmarks and shows the same 14-point overlay, HUD, pause/resume and exit
-summary. It shares the ONNX models in `pretrained/` with the Python app.
+The C++ side consists of two independently installable libraries sharing one
+result/timing/config contract (`common/`, namespace `face`):
+
+- **`face::ort`** (`onnxruntime/`) — biggest-face detection + 478-point
+  landmarks on ONNX Runtime (CUDA provider with CPU fallback). Video-file or
+  camera sources; CLI: `face_ort_cli`.
+- **`face::ds`** (`deepstream/`) — the same models through DeepStream
+  `nvinfer` (detector primary, landmarker secondary, custom CUDA
+  preprocessing for the rotated landmark crop). Video sources; CLI:
+  `face_ds_cli`. Built inside the `faceframework-ds` container.
+
+Both libraries expose `init()`, `process()`, `configure()` (runtime-safe
+thresholds with revision boundaries), `request_stop()` and `deinit()`. Every
+frame-bearing result carries the frame identity (`frame_index`,
+`source_index`, `pts_ns`, processed size), the configuration revision actually
+applied, the biggest face or an explicit no-face marker, tri-state stage
+timings (`runtime.timing`, `runtime.debug_timing`) and — when enabled — owned
+frame pixels (`runtime.deliver_frames`).
+
+Interactive display for the C++ side is the GTK example (a later iteration);
+for now the Python app (`main.py`) provides the OpenCV preview.
 
 ### Dependencies
 
-The C++ port does not bundle its dependencies; install them beforehand:
-
 - C++17 compiler and CMake >= 3.16
-- OpenCV built with the `core`, `imgproc`, `imgcodecs`, `videoio` and
-  `highgui` modules (GUI display needs a toolkit such as GTK)
-- ONNX Runtime **GPU** (shared libraries, CUDA Execution Provider)
-- CUDA + cuDNN runtime libraries for the GPU provider
-
-By default CMake picks up OpenCV through `find_package` (point it elsewhere
-with `-DOpenCV_DIR=...`) and ONNX Runtime from `$HOME/.local` (override with
-`-DORT_ROOT=...`).
+- `face::ort`: OpenCV (`core`, `imgproc`, `videoio`) and ONNX Runtime **GPU**
+  (shared libraries, CUDA Execution Provider). CMake picks OpenCV up through
+  `find_package` (override with `-DOpenCV_DIR=...`) and ONNX Runtime from
+  `$HOME/.local` (override with `-DORT_ROOT=...`).
+- `face::ds`: the DeepStream SDK, GStreamer development files and TensorRT —
+  only available inside the `faceframework-ds` container image (the host does
+  not provide them). It needs no OpenCV.
 
 ### Build and run
 
 ```bash
-cmake -S cpp -B cpp/build && cmake --build cpp/build -j
+# host build (ONNX Runtime backend only)
+cmake -S . -B build -DFACE_BUILD_DS=OFF && cmake --build build -j
+cmake --install build --prefix "$PWD/build/install"
+build/install/bin/face_ort_cli --video /path/to/clip.mp4 --timing
 
-cpp/build/face_video --pretrained pretrained --video /path/to/clip.mp4
-cpp/build/face_video --pretrained pretrained --camera 0
-cpp/build/face_video --pretrained pretrained --video clip.mp4 --far
+# both backends: ORT on the host, DS inside the container image
+container/build.sh
+container/run.sh --backend ort --video clip.mp4
+container/run.sh --backend ds  --video clip.mp4
 ```
 
-`--pretrained` is required; pass `--video` or `--camera` (`--camera` wins when
-both are given), and `--far` selects the full-range detector for faces beyond
-~2 m. Controls are the same as the Python app: `q` quits, `space` pauses.
-Thresholds are configurable via `--min-score`/`--nms-iou`; use `--cpu` to
-force the CPU provider, `--no-display` for headless benchmarking and
-`--max-frames N` to stop after N frames — the run then ends with per-stage
-latency histograms and a summary.
+`container/build.sh --backend ort|ds|all [--clean]` and
+`container/run.sh --backend ort|ds --video PATH [extra CLI args]` wrap the
+commands above. Install staging is project-local (`build/install`); the
+DeepStream build tree is `build-ds/`.
 
-### DeepStream C++ library
+CLI options (both): `--config PATH`, `--video PATH` / `--camera INDEX`
+(ORT only), `--detector near|far`, `--min-score F`, `--nms-iou F`,
+`--gpu-id N`, `--max-frames N`, `--timing`, `--debug-timing`,
+`--deliver-frames`, `--json PATH` + `--sample-every N` (parity-baseline
+records). The DeepStream CLI adds `--output-width/height`, `--no-rotate` and
+`--preprocess-lib PATH`.
 
-`cpp/deepstream/` adds a video-backed C++17 library that runs both ONNX models
-through DeepStream `nvinfer`: `init()`, `process()` (next decoded frame), and
-`deinit()`. It returns the largest face's detector box, six detector keypoints,
-478 landmarks, detector score and landmark presence score. The landmark crop is
-axis-aligned and square (up to 1.5x the longest face side, clipped to the
-frame), so there is no rotated affine warp; the crop is only resized to the
-model input. Build/run instructions and the API example are in
-[`cpp/deepstream/README.md`](cpp/deepstream/README.md).
+### Configuration
 
-The DeepStream SDK, GStreamer development files and TensorRT are required to
-build this library; the host setup above does not provide them. Use the
-`faceframework-ds` container as described in the library README.
+`config.json` is shared by the Python app and both C++ backends. Relative
+paths resolve against the config file's directory; `models.*` resolve against
+`pretrained_dir`. Legacy keys are migrated explicitly (`video.fallback_fps`
+→ `source.fallback_fps`, `camera.fps` → `source.camera_fps`,
+`deepstream.timing_max_age_frames` → `deepstream.inflight_max_age_frames`);
+the new key wins and a warning is printed. `faceframework/config.py` and
+`common/src/config.cpp` implement the same rules;
+`tools/check_config_parity.py` cross-checks them.
+
+### Parity baselines and consumers
+
+- `tests/fixtures/make_clips.py` generates deterministic clips from
+  `pretrained/portrait.jpg` (pan, rotate, scale, no-face, multi-face,
+  first-frame-face, one-frame-face).
+- `tests/baselines/` holds the pre-restructure capture JSONs (plus the
+  measured DeepStream noise floor); `tools/compare_baseline.py` gates the
+  restructured CLIs against them (exact face counts, 1e-2 px geometry, 1e-3
+  scores).
+- `tests/consumer/` builds small programs against the installed prefix via
+  `find_package(face_ort)` / `find_package(face_ds)` and exercises the
+  lifecycle, configuration boundaries, timing states, frame delivery,
+  cancellation and plugin discovery.
 
 ## Dependencies
 

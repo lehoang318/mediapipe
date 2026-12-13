@@ -1,9 +1,12 @@
 """Frame sources (video file or camera) with fps handling.
 
 * ``--video``: fps is read from the container; if it is missing or absurd the
-  configurable ``video.fallback_fps`` is used.
-* ``--camera``: fps comes from ``camera.fps`` in the config; the value is
-  pushed to the device (best effort) and also used to pace the display.
+  configurable ``source.fallback_fps`` is used.
+* ``--camera``: fps comes from ``source.camera_fps`` in the config; the value
+  is pushed to the device (best effort) and also used to pace the display.
+
+(Legacy ``video.fallback_fps`` / ``camera.fps`` keys are migrated by
+``faceframework.config``; the new keys win.)
 """
 
 from __future__ import annotations
@@ -91,5 +94,5 @@ def _deduce_fps(cap: cv2.VideoCapture, fallback: float):
 def open_source(video, camera, cfg) -> FrameSource:
     """Camera takes priority over video when both are supplied."""
     if camera is not None:
-        return CameraSource(camera, cfg.camera.fps)
-    return VideoFileSource(video, cfg.video.fallback_fps)
+        return CameraSource(camera, cfg.source.camera_fps)
+    return VideoFileSource(video, cfg.source.fallback_fps)

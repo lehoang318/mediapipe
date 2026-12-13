@@ -53,7 +53,10 @@ def parse_args(argv=None):
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    cfg = Config.load(args.config)
+    try:
+        cfg = Config.load(args.config)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"error: {exc}") from exc
     if cfg.loaded_from:
         print(f"[framework] config: {cfg.loaded_from}")
 

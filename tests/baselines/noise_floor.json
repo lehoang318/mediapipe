@@ -1,0 +1,17 @@
+{
+  "description": "DeepStream noise floor: same GPU/host/models, two identical runs of pan.mp4 near/rotate (cpp/deepstream/build/face_ds_cli). Both runs were bit-identical, so the recorded tolerances are the plan defaults, not measured noise.",
+  "command": "face_ds_cli --pretrained pretrained --video tests/fixtures/clips/pan.mp4 --sample-every 6 (twice)",
+  "date": "2026-12-13",
+  "worst_deltas": {
+    "score": 0.0,
+    "presence": 0.0,
+    "box_px": 0.0,
+    "keypoint_px": 0.0,
+    "landmark_px": 0.0
+  },
+  "tolerances_used": {
+    "box_px": 1e-2,
+    "score": 1e-3
+  },
+  "verdict": "PASS"
+}
