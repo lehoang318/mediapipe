@@ -1,7 +1,8 @@
 # Unified Linux x86_64 build/run image: Python, ORT, DeepStream and GTK.
-# Supported: NVIDIA driver 590.48.01 and the DeepStream 9.0 base (setup.md).
-# Host prerequisites: Docker, that driver, NVIDIA Container Toolkit. No host
-# Python packages, CUDA/cuDNN, OpenCV or ORT installation.
+# Example: NVIDIA driver 590.48.01 and the DeepStream 9.0 base (docs/setup.md).
+# Host prerequisites: Docker, that driver, NVIDIA Container Toolkit. Model
+# preparation uses a host virtualenv; host CUDA/cuDNN, OpenCV and ORT are not
+# required for image builds or application runs.
 #
 #   container/build.sh
 #   container/run.sh --gtk --backend ort --video clip.mp4

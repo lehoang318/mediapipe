@@ -3,10 +3,10 @@ candidates, aligns them against the MediaPipe reference and writes the summary
 report.
 
     python -m eval.run --config eval/eval.json --video clip.mp4 \
-        --approaches py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
+        --approaches py_ort,cpp_ort,cpp_ds --warmup 30 --verify-frames
 
 Each approach runs in its own process and environment (interpreter paths and
-the DeepStream command template come from eval.json). Outputs land in
+runner binaries come from eval/eval.json). Outputs land in
 runs/<run_id>/: <approach>.jsonl, <approach>.frames.jsonl,
 <approach>.timing.json, per-run logs, summary.json and summary.md. A backend
 that fails does not stop the others; the failure and its log tail are

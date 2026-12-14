@@ -2,8 +2,8 @@
 
 MediaPipe face detection + 478-point landmarks reimplemented in Python on ONNX
 Runtime, plus two separately installable C++17 backends (`backends/onnxruntime/`,
-`backends/deepstream/`) over a shared contract in `common/`. `README.md` is the user
-manual; this file is the agent cheat sheet.
+`backends/deepstream/`) over a shared contract in `common/`. `README.md` and
+`docs/` are the user documentation; this file is the agent cheat sheet.
 
 ## Layout and flow
 
@@ -69,8 +69,9 @@ manual; this file is the agent cheat sheet.
   (`container/build.sh --gtk`) and install to `build/install-gtk/bin`
   (kept apart from `build/install`). `examples/gtk/render.{h,cpp}` holds the
   OpenCV overlay and HUD drawing; only the GTK example uses it.
-  `config/config.gtk-ort.ini` / `config/config.gtk-ds.ini` are the ready-to-use
-  per-binary configs (`gtk.backend`; everything else from the defaults).
+  `config/config.gtk-ort.ini` / `config/config.gtk-ds.ini` select the binary and
+  set `models.pretrained_dir = ../pretrained`; everything else comes from the
+  defaults.
   Synthetic X key injection was tried and does not reach GTK4 apps in
   this environment (verified with a minimal probe), so Ctrl+W /
   close-request cannot be driven from tests here — the other termination
@@ -80,7 +81,8 @@ manual; this file is the agent cheat sheet.
 ## Commands
 
 ```bash
-# Docker-only: host needs Docker, NVIDIA driver 590.48.01 and Container Toolkit.
+# C++ builds and runs use Docker; model preparation uses the host .venv.
+# The example host needs Docker, NVIDIA driver 590.48.01 and Container Toolkit.
 # DeepStream base is fixed to 9.0 (image faceframework-all:ds9.0), see common.sh.
 container/build.sh --gtk                 # image, both backends, eval runners, GTK
 container/build.sh --models               # official models
@@ -97,7 +99,7 @@ container/run.sh --gtk --backend ds --config config/config.gtk-ds.ini --video cl
 
 # Four-way evaluation: all four runners are separate processes in one image.
 container/run.sh --eval --config eval/eval.json --video clip.mp4 \
-  --approaches py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
+  --approaches py_ort,cpp_ort,cpp_ds --warmup 30 --verify-frames
 ```
 
 - `pretrained/` is generated and gitignored. Prepare it explicitly with

@@ -32,6 +32,6 @@ def ensure_models(pretrained_dir: str | Path, log=print):
         raise SystemExit(
             f"error: missing ONNX models in {directory}: {', '.join(missing)}\n"
             "       prepare them on the host: container/build.sh --models,"
-            " then container/build.sh --convert (see setup.md, step 4)")
+            " then container/build.sh --convert (see docs/setup.md)")
     log("[models] using " + ", ".join(str(p) for p in required))
     return detectors, landmarker

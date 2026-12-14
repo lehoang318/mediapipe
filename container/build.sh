@@ -9,7 +9,7 @@
 #   container/build.sh --help
 #
 # Host prerequisites: Docker, NVIDIA driver 590.48.01 and NVIDIA Container
-# Toolkit (see setup.md) for the C++ builds. --models/--convert need only
+# Toolkit (see docs/setup.md) for the C++ builds. --models/--convert need only
 # .venv (python3 -m venv .venv && .venv/bin/pip install -r requirements.txt).
 # An existing project image is reused without contacting the registry. After
 # changing container/Dockerfile.all or the requirements files, pass --force.

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Supported DeepStream base (driver 590.48.01, see setup.md). The CUDA dev
+# Example DeepStream base (driver 590.48.01, see docs/setup.md). The CUDA dev
 # package series must match the base's CUDA runtime (Dockerfile.all).
 DS_VERSION=9.0
 ALL_BASE_IMAGE=nvcr.io/nvidia/deepstream:9.0-samples-multiarch
