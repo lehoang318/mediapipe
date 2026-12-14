@@ -1,4 +1,9 @@
-# Runtime dependencies: run the face framework (main.py) on the ONNX models.
+# Host virtualenv (.venv): model download, ONNX conversion, parity checks
+# and running the framework (main.py). The Docker image
+# installs its own pinned environment from container/requirements-app.txt.
 onnxruntime-gpu>=1.30
 numpy>=2.0
 opencv-python==5.0.0.93     # full build (QT GUI) for cv2.imshow preview
+tensorflow-cpu>=2.21        # tflite interpreter + tf2onnx backend (conversion only)
+tf2onnx>=1.17
+onnx>=1.22

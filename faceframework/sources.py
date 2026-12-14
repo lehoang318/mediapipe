@@ -4,9 +4,6 @@
   configurable ``source.fallback_fps`` is used.
 * ``--camera``: fps comes from ``source.camera_fps`` in the config; the value
   is pushed to the device (best effort) and also used to pace the display.
-
-(Legacy ``video.fallback_fps`` / ``camera.fps`` keys are migrated by
-``faceframework.config``; the new keys win.)
 """
 
 from __future__ import annotations

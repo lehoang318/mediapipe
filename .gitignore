@@ -2,23 +2,24 @@
 __pycache__/
 *.py[cod]
 .venv/
-.venv-eval/
 .pipcache/
 .pytest_cache/
 .mypy_cache/
 *.part
 
-# Generated models (tflite + onnx + task bundle)
-pretrained/
+# Generated models: ONNX and TFLite are tracked; the task bundle, engines and
+# DeepStream caches stay ignored.
+pretrained/*
+!pretrained/*.task
+!pretrained/*.onnx
+!pretrained/*.tflite
 
 # C++ build trees
 build/
 build-*/
-tests/consumer/build*/
-tests/fixtures/clips/
 
 # Evaluation runs (eval.run outputs). Files written by an older root-owned image
-# can be removed with: docker run --rm --user 0:0 -v $PWD:$PWD -w $PWD faceframework-all:latest rm -rf runs
+# can be removed with: docker run --rm --user 0:0 -v $PWD:$PWD -w $PWD faceframework-all:ds9.0 rm -rf runs
 runs/
 
 # Editors / OS

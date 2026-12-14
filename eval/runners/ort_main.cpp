@@ -5,7 +5,7 @@
 // timing summary) into --out-dir. Statistics live here, never in the backend
 // library. See runner_common.h for the artifact schemas.
 //
-//   eval_runner_ort --config config.json --video clip.mp4 --out-dir runs/X \
+//   eval_runner_ort --config config/config.ini --video clip.mp4 --out-dir runs/X \
 //       [--warmup 30] [--max-frames N] [--verify-frames] [--slow-consumer-ms N]
 
 #include <face/config.hpp>
@@ -77,9 +77,6 @@ int main(int argc, char** argv) {
     return 1;
   }
   face::Config config = std::move(loaded.config);
-  for (const std::string& warning : config.warnings) {
-    std::cerr << "[config] " << warning << "\n";
-  }
   config.source.video = opt.video;
   config.source.has_camera = false;
   if (!opt.detector.empty()) config.detector.variant = opt.detector;

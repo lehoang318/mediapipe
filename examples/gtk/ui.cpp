@@ -1,7 +1,7 @@
 #include "ui.h"
 
+#include <face/ini.hpp>
 #include <face_eval/fifo.hpp>
-#include <nlohmann/json.hpp>
 
 #include "render.h"
 
@@ -58,8 +58,8 @@ gboolean on_worker_done(gpointer user_data);
 void usage(const char* argv0, const char* backend) {
   std::cerr
       << "usage: " << argv0 << " [options]\n"
-      << "  --config PATH       JSON config (default: $FACE_REPO_ROOT/config.json,\n"
-      << "                      then ./config.json, then built-in defaults)\n"
+      << "  --config PATH       INI config (default: $FACE_REPO_ROOT/config/config.ini,\n"
+      << "                      then ./config/config.ini, then built-in defaults)\n"
       << "  --video PATH        input video file (overrides source.video)\n"
       << "  --camera INDEX      camera device index (overrides source.camera)\n"
       << "  --pace              pace file playback in real time\n"
@@ -194,7 +194,7 @@ bool prepare_config(const Options& opt, const std::string& backend,
   // does not carry GTK keys; read the raw file.
   if (config->config_path.empty()) {
     *error = "no config file found; gtk.backend must be \"" + backend +
-             "\" for this binary (pass --config or create config.json)";
+             "\" for this binary (pass --config or create config/config.ini)";
     return false;
   }
   std::ifstream in(config->config_path);
@@ -202,27 +202,23 @@ bool prepare_config(const Options& opt, const std::string& backend,
     *error = "cannot read " + config->config_path;
     return false;
   }
-  nlohmann::json root;
-  try {
-    root = nlohmann::json::parse(in);
-  } catch (const std::exception& e) {
-    *error = "invalid JSON in " + config->config_path + ": " + e.what();
+  face::IniSections sections;
+  std::string parse_error;
+  if (!face::ParseIni(in, &sections, &parse_error)) {
+    *error = "invalid config " + config->config_path + ": " + parse_error;
     return false;
   }
-  const nlohmann::json gtk_section =
-      root.contains("gtk") && root["gtk"].is_object()
-          ? root["gtk"]
-          : nlohmann::json::object();
-  if (!gtk_section.contains("backend") || gtk_section["backend"].is_null()) {
+  std::string value;
+  const auto gtk = sections.find("gtk");
+  if (gtk != sections.end()) {
+    const auto backend_value = gtk->second.find("backend");
+    if (backend_value != gtk->second.end()) value = backend_value->second;
+  }
+  if (value.empty()) {
     *error = "gtk.backend is not set; set it to \"" + backend +
              "\" for this binary (face_gtk_" + backend + ")";
     return false;
   }
-  if (!gtk_section["backend"].is_string()) {
-    *error = "gtk.backend must be a string";
-    return false;
-  }
-  const std::string value = gtk_section["backend"].get<std::string>();
   if (value != backend) {
     *error = "gtk.backend is \"" + value + "\" but this binary is face_gtk_" +
              backend + "; set gtk.backend to \"" + backend + "\"";
@@ -732,6 +728,37 @@ const face_eval::FieldSummary* find_field(const face_eval::Summary& s,
   return nullptr;
 }
 
+std::string json_string(const std::string& value) {
+  std::string out = "\"";
+  for (const unsigned char c : value) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char escaped[8];
+          std::snprintf(escaped, sizeof escaped, "\\u%04x", c);
+          out += escaped;
+        } else {
+          out += static_cast<char>(c);
+        }
+    }
+  }
+  return out + "\"";
+}
+
+const char* json_bool(bool value) { return value ? "true" : "false"; }
+
+std::string json_number(bool available, double value) {
+  if (!available || !std::isfinite(value)) return "null";
+  std::ostringstream os;
+  os << std::setprecision(17) << value;
+  return os.str();
+}
+
 bool write_report(RunContext& ctx) {
   if (ctx.report_written.exchange(true)) return true;
   const RunRecord& r = ctx.record;
@@ -839,43 +866,35 @@ bool write_report(RunContext& ctx) {
       return false;
     }
     std::ostringstream collector_os;
-    out << std::setprecision(6);
     face_eval::write_summary_json(collector_os, s);
-    nlohmann::json j;
-    j["collector"] = nlohmann::json::parse(collector_os.str());
-    j["backend_description"] = r.backend_description;
-    j["source"] = r.source;
-    j["is_camera"] = r.is_camera;
-    j["paced"] = r.paced;
-    j["exit_reason"] = r.exit_reason;
-    j["init_failed"] = r.init_failed;
+    const bool playback_ok = s.steady_wall_valid && playback_fps > 0.0;
     // Unavailable values are null, never a fabricated 0 or -1.
-    if (r.init_failed) {
-      j["init_ms"] = nullptr;
-    } else {
-      j["init_ms"] = r.init_ms;
+    out << "{\"collector\":" << collector_os.str()
+        << ",\"backend_description\":" << json_string(r.backend_description)
+        << ",\"source\":" << json_string(r.source)
+        << ",\"is_camera\":" << json_bool(r.is_camera)
+        << ",\"paced\":" << json_bool(r.paced)
+        << ",\"exit_reason\":" << json_string(r.exit_reason)
+        << ",\"init_failed\":" << json_bool(r.init_failed)
+        << ",\"init_ms\":" << json_number(!r.init_failed, r.init_ms)
+        << ",\"configure\":" << json_string(r.configure_note)
+        << ",\"timing_enabled\":" << json_bool(r.timing_enabled)
+        << ",\"warmup_n\":" << r.warmup_n
+        << ",\"processed\":" << r.processed
+        << ",\"with_face\":" << r.with_face
+        << ",\"display_shown\":" << r.display_shown
+        << ",\"display_dropped\":" << r.display_dropped
+        << ",\"src_fps\":" << json_number(true, r.src_fps)
+        << ",\"proc_fps_ema\":" << json_number(true, r.proc_fps_ema)
+        << ",\"playback_fps\":" << json_number(playback_ok, playback_fps)
+        << ",\"processing_capacity_fps\":"
+        << json_number(have_active, have_active ? 1000.0 / active->p50 : 0.0)
+        << ",\"caveats\":[";
+    for (size_t i = 0; i < r.caveats.size(); ++i) {
+      if (i) out << ",";
+      out << json_string(r.caveats[i]);
     }
-    j["configure"] = r.configure_note;
-    j["timing_enabled"] = r.timing_enabled;
-    j["warmup_n"] = r.warmup_n;
-    j["processed"] = r.processed;
-    j["with_face"] = r.with_face;
-    j["display_shown"] = r.display_shown;
-    j["display_dropped"] = r.display_dropped;
-    j["src_fps"] = r.src_fps;
-    j["proc_fps_ema"] = r.proc_fps_ema;
-    if (s.steady_wall_valid && playback_fps > 0.0) {
-      j["playback_fps"] = playback_fps;
-    } else {
-      j["playback_fps"] = nullptr;
-    }
-    if (have_active) {
-      j["processing_capacity_fps"] = 1000.0 / active->p50;
-    } else {
-      j["processing_capacity_fps"] = nullptr;
-    }
-    j["caveats"] = r.caveats;
-    out << j.dump() << "\n";
+    out << "]}\n";
     std::cout << "report: " << ctx.opt.report_path << "\n";
   }
   return true;

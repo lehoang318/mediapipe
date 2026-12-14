@@ -3,24 +3,17 @@
 # face_gtk_ds links face::ds. The runtime gtk.backend config must name the
 # same backend (enforced by the app, not the build). GTK is detected by the
 # root CMake (FACE_BUILD_GTK=AUTO/ON/OFF); this file requires it.
+# render.{h,cpp} (OpenCV overlay and HUD drawing) is compiled into face_gtk_ui.
 
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 
-if(NOT TARGET face_render)
-  message(FATAL_ERROR
-    "the GTK example needs the shared renderer (face_render); "
-    "build with FACE_BUILD_TOOLS=ON")
-endif()
-
-add_library(face_gtk_ui STATIC ui.cpp)
+add_library(face_gtk_ui STATIC ui.cpp render.cpp)
 target_compile_features(face_gtk_ui PUBLIC cxx_std_17)
 set_target_properties(face_gtk_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(face_gtk_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-# The gtk.backend check reads the raw config file with the vendored parser.
-target_include_directories(face_gtk_ui PRIVATE
-  "${PROJECT_SOURCE_DIR}/third_party")
+# The gtk.backend check reads the raw config file with face::ParseIni.
 target_link_libraries(face_gtk_ui PUBLIC
-  PkgConfig::GTK4 face::common face_render face::eval_fifo ${OpenCV_LIBS})
+  PkgConfig::GTK4 face::common face::eval_fifo ${OpenCV_LIBS})
 
 if(FACE_BUILD_ORT)
   add_executable(face_gtk_ort main_ort.cpp)

@@ -1,44 +1,39 @@
 """Configuration loading for the face framework.
 
-Reads ``config.json`` (repo root by default) and merges it over built-in
+Reads ``config/config.ini`` (by default) and merges it over built-in
 defaults, so a missing file or missing key never breaks a run.
 
-Legacy keys are migrated explicitly:
+The file format is the INI subset that ``common/src/ini.cpp`` parses, so
+Python and the C++ backends read one file identically:
 
-=========== ================================= ==============================
-Legacy key    New key
-=========== ================================= ==============================
-video.fallback_fps  source.fallback_fps
-camera.fps          source.camera_fps
-deepstream.timing_max_age_frames
-                   deepstream.inflight_max_age_frames
-=========== ================================= ==============================
-
-New and legacy keys may coexist; the new key wins and a warning is printed.
-Identical values are accepted silently. ``face.min_score``, ``face.nms_iou``,
-``display.window`` and ``pretrained_dir`` are unchanged.
+- ``[section]`` headers and ``key = value`` lines. Blank lines and lines
+  starting with ``#`` or ``;`` are ignored. Values are trimmed; there are no
+  inline comments, quoting, escapes or continuation lines.
+- Keys before the first section, duplicate sections and duplicate keys are
+  errors. Unknown sections and keys are ignored.
+- An empty value means unset, for nullable keys only.
+- Booleans are ``true``/``false``; lists are comma-separated.
 
 Relative paths inside a config file resolve against the config file's
-directory (``pretrained_dir``); ``models.*`` resolve against ``pretrained_dir``.
-The default ``config.json`` at the repo root keeps the historical behavior.
-These are the same rules ``common/src/config.cpp`` implements for the C++
-backends, so Python and C++ resolve one file identically.
+directory (``models.pretrained_dir``); ``models.*`` resolve against
+``pretrained_dir``. The default ``config/config.ini`` keeps the historical
+behavior. These are the same rules ``common/src/config.cpp``
+implements for the C++ backends.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
-import json
-import sys
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import REPO_ROOT
 
 DEFAULTS = {
-    "pretrained_dir": "pretrained",
     "models": {
+        "pretrained_dir": "pretrained",
         "detector_near": "blaze_face_short_range.onnx",
         "detector_far": "blaze_face_full_range.onnx",
         "landmarker": "face_landmarks_detector.onnx",
@@ -48,7 +43,7 @@ DEFAULTS = {
     "face": {
         "min_score": 0.7,
         "nms_iou": 0.5,
-        # MediaPipe task settings (eval runner). A null
+        # MediaPipe task settings (eval runner). An empty
         # min_detection_confidence falls back to min_score.
         "min_detection_confidence": None,
         "min_face_presence_confidence": 0.5,
@@ -78,19 +73,56 @@ DEFAULTS = {
         "inflight_max_entries": 256,
     },
     "display": {"window": "face_framework"},
-    "eval": {},
-    "gtk": {},
 }
 
-# (legacy section, legacy key) -> (new section, new key)
-_LEGACY_MOVES = (
-    (("video", "fallback_fps"), ("source", "fallback_fps")),
-    (("camera", "fps"), ("source", "camera_fps")),
-    (("deepstream", "timing_max_age_frames"),
-     ("deepstream", "inflight_max_age_frames")),
-)
+# section -> key -> kind. Kinds: str, bool, int, float, list. A trailing "?"
+# marks a nullable key (empty = unset). Keys outside this table are ignored.
+_SCHEMA = {
+    "models": {
+        "pretrained_dir": "str",
+        "detector_near": "str",
+        "detector_far": "str",
+        "landmarker": "str",
+        "face_landmarker_task": "str",
+    },
+    "detector": {"variant": "str"},
+    "face": {
+        "min_score": "float",
+        "nms_iou": "float",
+        "min_detection_confidence": "float?",
+        "min_face_presence_confidence": "float",
+        "min_tracking_confidence": "float",
+    },
+    "source": {
+        "video": "str?",
+        "camera": "int?",
+        "fallback_fps": "float",
+        "camera_fps": "float",
+        "pace": "bool",
+    },
+    "runtime": {
+        "gpu_id": "int",
+        "providers": "list",
+        "timing": "bool",
+        "debug_timing": "bool",
+        "deliver_frames": "bool",
+    },
+    "deepstream": {
+        "output_width": "int",
+        "output_height": "int",
+        "rotate_landmarks": "bool",
+        "preprocess_lib_path": "str",
+        "stall_timeout_ms": "int",
+        "inflight_max_age_frames": "int",
+        "inflight_max_entries": "int",
+    },
+    "display": {"window": "str"},
+}
 
 _KNOWN_PROVIDERS = ("CUDAExecutionProvider", "CPUExecutionProvider")
+_SPACE = " \t\r"
+_INT_RE = re.compile(r"-?[0-9]+")
+_NUMBER_RE = re.compile(r"-?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?")
 
 
 @dataclass
@@ -161,10 +193,7 @@ class Config:
     runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
     deepstream: DeepStreamConfig = field(default_factory=DeepStreamConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
-    eval: dict = field(default_factory=dict)
-    gtk: dict = field(default_factory=dict)
     loaded_from: Path | None = None
-    warnings: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Config":
@@ -175,20 +204,12 @@ class Config:
             if not resolved.is_file():
                 raise FileNotFoundError(f"config {resolved}: file not found")
         else:
-            resolved = REPO_ROOT / "config.json"
-        try:
-            raw = json.loads(resolved.read_text()) if resolved.exists() else {}
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"config {resolved}: invalid JSON: {exc}") from exc
-        if not isinstance(raw, dict):
-            raise ValueError(f"config {resolved}: root must be a JSON object")
-        raw, warnings = _migrate_legacy(raw)
-        for warning in warnings:
-            print(f"[config] {warning}", file=sys.stderr)
-        merged = _merge(copy.deepcopy(DEFAULTS), raw)
+            resolved = REPO_ROOT / "config" / "config.ini"
+        sections = parse_ini(resolved) if resolved.exists() else {}
+        merged = _merge(copy.deepcopy(DEFAULTS), _typed(sections))
         _validate(merged)
         return cls(
-            pretrained_dir=str(merged["pretrained_dir"]),
+            pretrained_dir=str(merged["models"]["pretrained_dir"]),
             models=_build(ModelsConfig, merged["models"]),
             detector=_build(DetectorConfig, merged["detector"]),
             face=_build(FaceConfig, merged["face"]),
@@ -196,10 +217,7 @@ class Config:
             runtime=_build(RuntimeSettings, merged["runtime"]),
             deepstream=_build(DeepStreamConfig, merged["deepstream"]),
             display=_build(DisplayConfig, merged["display"]),
-            eval=merged.get("eval", {}),
-            gtk=merged.get("gtk", {}),
             loaded_from=resolved if resolved.exists() else None,
-            warnings=warnings,
         )
 
     def pretrained_path(self) -> Path:
@@ -221,25 +239,90 @@ class Config:
         return self.pretrained_path() / p
 
 
-def _migrate_legacy(raw: dict) -> tuple[dict, list[str]]:
-    warnings: list[str] = []
-    for (old_sec, old_key), (new_sec, new_key) in _LEGACY_MOVES:
-        section = raw.get(old_sec)
-        if not isinstance(section, dict) or old_key not in section:
+def parse_ini(path: Path) -> dict[str, dict[str, str]]:
+    """Parse the shared INI subset into {section: {key: raw value}}."""
+    with path.open(encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    sections: dict[str, dict[str, str]] = {}
+    current: dict[str, str] | None = None
+    for number, raw in enumerate(text.split("\n"), start=1):
+        line = raw.strip(_SPACE)
+        if not line or line[0] in "#;":
             continue
-        value = section.pop(old_key)
-        target = raw.get(new_sec)
-        if not isinstance(target, dict):
-            target = {}
-            raw[new_sec] = target
-        if new_key in target:
-            if target[new_key] != value:
-                warnings.append(
-                    f"{new_sec}.{new_key} overrides legacy "
-                    f"{old_sec}.{old_key}")
-            continue  # new key wins; identical values are silent
-        target[new_key] = value
-    return raw, warnings
+        problem = None
+        if line[0] == "[":
+            name = line[1:-1].strip(_SPACE)
+            if line[-1] != "]":
+                problem = "section header must end with ']'"
+            elif not name:
+                problem = "empty section name"
+            elif name in sections:
+                problem = f"duplicate section [{name}]"
+            else:
+                current = sections[name] = {}
+                continue
+        elif current is None:
+            problem = "key before the first [section]"
+        else:
+            key, sep, value = line.partition("=")
+            key = key.strip(_SPACE)
+            if not sep:
+                problem = "expected key = value"
+            elif not key:
+                problem = "empty key"
+            elif key in current:
+                problem = f"duplicate key {key} in this section"
+            else:
+                current[key] = value.strip(_SPACE)
+                continue
+        raise ValueError(f"config {path}: invalid INI: line {number}: {problem}")
+    return sections
+
+
+def _convert(name: str, raw: str, kind: str):
+    nullable = kind.endswith("?")
+    base = kind.rstrip("?")
+    if nullable and raw == "":
+        return None
+    if base == "str":
+        return raw
+    if base == "bool":
+        if raw == "true":
+            return True
+        if raw == "false":
+            return False
+        raise ValueError(f"{name} must be true or false")
+    if base == "int":
+        if not _INT_RE.fullmatch(raw):
+            raise ValueError(f"{name} must be an integer")
+        value = int(raw)
+        if not -(2 ** 31) <= value < 2 ** 31:
+            raise ValueError(f"{name} is out of range")
+        return value
+    if base == "float":
+        if not _NUMBER_RE.fullmatch(raw):
+            raise ValueError(f"{name} must be a number")
+        return float(raw)
+    if base == "list":
+        if raw == "":
+            return []
+        items = [item.strip(_SPACE) for item in raw.split(",")]
+        if any(not item for item in items):
+            raise ValueError(
+                f"{name} must be a comma-separated list of names")
+        return items
+    raise AssertionError(f"unknown kind {kind!r}")
+
+
+def _typed(sections: dict[str, dict[str, str]]) -> dict:
+    typed = {}
+    for section, keys in _SCHEMA.items():
+        values = sections.get(section, {})
+        typed[section] = {
+            key: _convert(f"{section}.{key}", values[key], kind)
+            for key, kind in keys.items() if key in values
+        }
+    return typed
 
 
 def _validate(m: dict) -> None:
@@ -247,7 +330,8 @@ def _validate(m: dict) -> None:
         if not condition:
             raise ValueError(f"config: {message}")
 
-    check(m["pretrained_dir"], "pretrained_dir must not be empty")
+    check(m["models"]["pretrained_dir"],
+          "models.pretrained_dir must not be empty")
     for name in ("detector_near", "detector_far", "landmarker",
                  "face_landmarker_task"):
         check(m["models"][name], f"models.{name} must not be empty")

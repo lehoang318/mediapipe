@@ -2,7 +2,7 @@
 """Face framework entry point.
 
     python main.py --video PATH     # fps from the video, config fallback
-    python main.py --camera INDEX   # fps from config.json (priority over --video)
+    python main.py --camera INDEX   # fps from config/config.ini (priority over --video)
     python main.py --video PATH --far   # use the far-range (full-range) detector
 
 Reads frames, detects the biggest face with score >= face.min_score, extracts
@@ -39,7 +39,7 @@ def parse_args(argv=None):
     parser.add_argument("--camera", type=int, metavar="INDEX",
                         help="camera device index (takes priority over --video)")
     parser.add_argument("--config", type=Path, default=None, metavar="PATH",
-                        help="json config file (default: config.json at repo root)")
+                        help="INI config file (default: config/config.ini)")
     parser.add_argument("--far", action="store_true",
                         help="use the far-range (full-range) detector for faces "
                              "beyond ~2 m instead of the default near-range one")

@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
-# Host-side Docker plumbing. Sourced by build.sh / run.sh / test.sh; no CLI here.
+# Host-side Docker plumbing. Sourced by build.sh / run.sh; no CLI here.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# DeepStream bases you can choose with FACE_DS_VERSION. Nothing is matched to
-# the driver automatically: check the NVIDIA link for your GPU and driver.
-# Row: DS version | base image | pinned image ID | docs minimum driver |
-# CUDA dev package series (Dockerfile.all) | NVIDIA install docs.
-DS_RECIPES=(
-  "9.2|ghcr.io/nvidia/deepstream:9.2-samples-multiarch|sha256:aa0c43d9b19230ad2009a5548fce25597b45ffd875116d1d7a7f8c4e51962016|595.58.03|13-2|https://docs.nvidia.com/deepstream/text/DS_Installation.html"
-  "9.0|nvcr.io/nvidia/deepstream:9.0-samples-multiarch|sha256:f28592681ec863f9bd90c39a1759b93ec34eb00e2348d70e659fd98aaa1eb87b|590.48.01|13-1|https://archive.docs.nvidia.com/metropolis/deepstream/9.0/text/DS_Installation.html"
-)
-DS_VERSION= ALL_BASE_IMAGE= ALL_BASE_IMAGE_ID= DS_CUDA_SERIES= ALL_IMAGE=
+# Supported DeepStream base (driver 590.48.01, see setup.md). The CUDA dev
+# package series must match the base's CUDA runtime (Dockerfile.all).
+DS_VERSION=9.0
+ALL_BASE_IMAGE=nvcr.io/nvidia/deepstream:9.0-samples-multiarch
+ALL_BASE_IMAGE_ID=sha256:f28592681ec863f9bd90c39a1759b93ec34eb00e2348d70e659fd98aaa1eb87b
+DS_CUDA_SERIES=13-1
+ALL_IMAGE="${FACE_ALL_IMAGE:-faceframework-all:ds$DS_VERSION}"
 # The repository is mounted at its host path. External files are mounted one at
 # a time below this directory; a parent directory is never mounted.
 MOUNT_ROOT=/run/face-mounts
@@ -28,56 +26,20 @@ DOCKER_RUN=()
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-# Stop and list the DeepStream choices. Called when no base was selected.
-need_ds_version() {
-  local candidate ver min link
-  printf 'error: choose a DeepStream base with FACE_DS_VERSION. Check your GPU and driver in the NVIDIA link first:\n' >&2
-  for candidate in "${DS_RECIPES[@]}"; do
-    IFS='|' read -r ver _ _ min _ link <<<"$candidate"
-    printf '  FACE_DS_VERSION=%s  docs minimum driver %s  %s\n' "$ver" "$min" "$link" >&2
-  done
-  printf 'Example: FACE_DS_VERSION=9.0 container/build.sh\n' >&2
-  exit 1
-}
-
-# Select the base named by FACE_DS_VERSION and show the host driver beside the
-# documented minimum. Nothing is compared or blocked automatically.
-select_ds_recipe() {
-  local candidate ver image id min series link driver=""
-  [[ -n "${FACE_DS_VERSION:-}" ]] || return 0
-  for candidate in "${DS_RECIPES[@]}"; do
-    IFS='|' read -r ver image id min series link <<<"$candidate"
-    if [[ "$ver" == "$FACE_DS_VERSION" ]]; then
-      DS_VERSION=$ver ALL_BASE_IMAGE=$image ALL_BASE_IMAGE_ID=$id DS_CUDA_SERIES=$series
-      ALL_IMAGE="${FACE_ALL_IMAGE:-faceframework-all:ds$ver}"
-      if command -v nvidia-smi >/dev/null 2>&1; then
-        driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | tr -d '[:space:]' || true)
-      fi
-      printf 'DeepStream %s selected. Host driver: %s. Docs minimum: %s (%s)\n' "$ver" "${driver:-unknown}" "$min" "$link" >&2
-      return 0
-    fi
-  done
-  printf 'error: unknown FACE_DS_VERSION=%s\n' "$FACE_DS_VERSION" >&2
-  need_ds_version
-}
-select_ds_recipe
-
 check_docker() {
   command -v docker >/dev/null 2>&1 || die 'Docker is not installed or not on PATH.'
   docker info >/dev/null 2>&1 || die 'Cannot connect to Docker. Check the daemon, Docker installation and user permissions.'
 }
 
 build_image() {
-  local actual expected
-  [[ -n "$ALL_BASE_IMAGE" ]] || need_ds_version
-  if [[ "${FACE_SKIP_BASE_PULL:-0}" != 1 ]]; then docker pull "$ALL_BASE_IMAGE"; fi
-  actual=$(docker image inspect "$ALL_BASE_IMAGE" --format '{{.Id}}' 2>/dev/null) || true
-  expected="$ALL_BASE_IMAGE_ID"
-  [[ -n "$actual" ]] || die "base image $ALL_BASE_IMAGE is unavailable; install Docker and enable network access to GHCR, or provide the image manually"
-  [[ "$actual" == "$expected" ]] || die "DeepStream base content changed ($actual). The CUDA/ORT combination below is tested with the pinned base; update the compatibility recipe deliberately rather than using an untested tag."
+  local actual
   if [[ "${FORCE:-0}" != 1 ]] && docker image inspect "$ALL_IMAGE" >/dev/null 2>&1; then
     return 0
   fi
+  if [[ "${FACE_SKIP_BASE_PULL:-0}" != 1 ]]; then docker pull "$ALL_BASE_IMAGE"; fi
+  actual=$(docker image inspect "$ALL_BASE_IMAGE" --format '{{.Id}}' 2>/dev/null) || true
+  [[ -n "$actual" ]] || die "base image $ALL_BASE_IMAGE is unavailable; check network access to NVIDIA NGC (nvcr.io) or load the image locally under that name"
+  [[ "$actual" == "$ALL_BASE_IMAGE_ID" ]] || die "DeepStream base content changed ($actual). The CUDA/ORT combination below is tested with the pinned base; update the compatibility recipe deliberately rather than using an untested tag."
   # Build without a repository mount. Host networking is used only because
   # the pinned upstream base configures its package repositories that way.
   docker build --network host --pull=false \
@@ -224,7 +186,6 @@ display_args() {
 # Build DOCKER_RUN for one command in IMAGE. Container user = caller UID:GID.
 docker_command() {
   local image=$1 tty=()
-  [[ -n "$image" ]] || need_ds_version
   shift
   if [[ -t 0 && -t 1 ]]; then tty=(-t); fi
   DOCKER_RUN=(docker run --rm -i ${tty[@]+"${tty[@]}"} --user "$(id -u):$(id -g)"

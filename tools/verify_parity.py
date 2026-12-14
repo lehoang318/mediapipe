@@ -93,10 +93,12 @@ def main() -> None:
             max_abs = float(np.max(np.abs(a - b)))
             denom = np.maximum(np.maximum(np.abs(a), np.abs(b)), 1e-6)
             max_rel = float(np.max(np.abs(a - b) / denom))
-            status = "OK " if max_abs <= atol else "FAIL"
+            # Written as "not <=" so a NaN difference fails the check.
+            passed = max_abs <= atol
+            status = "OK " if passed else "FAIL"
             print(f"   output {i}: shape {a.shape}  max_abs={max_abs:.3e}  "
                   f"max_rel={max_rel:.3e}  [{status}]")
-            if max_abs > atol:
+            if not passed:
                 failures.append((tflite_name, f"output {i} max_abs={max_abs:.3e}"))
                 ok = False
         if ok:

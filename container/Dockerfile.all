@@ -1,27 +1,25 @@
 # Unified Linux x86_64 build/run image: Python, ORT, DeepStream and GTK.
-# Host prerequisites: Docker, a compatible NVIDIA driver, NVIDIA Container
-# Toolkit. No host Python packages, CUDA/cuDNN, OpenCV or ORT installation.
+# Supported: NVIDIA driver 590.48.01 and the DeepStream 9.0 base (setup.md).
+# Host prerequisites: Docker, that driver, NVIDIA Container Toolkit. No host
+# Python packages, CUDA/cuDNN, OpenCV or ORT installation.
 #
-#   container/build.sh       # builds this image
-#   container/run.sh --backend ort --video clip.mp4
+#   container/build.sh
+#   container/run.sh --gtk --backend ort --video clip.mp4
 #
-# The DS base is chosen by container/common.sh from the host driver (DS 9.2 on
-# CUDA 13.2 or DS 9.0 on CUDA 13.1). The samples recipes follow NVIDIA's pinned
-# x86 samples Dockerfiles (Apache-2.0), e.g. v9.2.0:
-# https://github.com/NVIDIA/DeepStream/blob/v9.2.0/deepstream_dockers/x86_dockerfiles/Dockerfile_samples_x86
+# The base and its CUDA dev series are set by container/common.sh. The recipe
+# follows NVIDIA's x86 samples Dockerfile for DeepStream 9.0 (Apache-2.0).
 # This independent adaptation is not an NVIDIA-supported image. NVIDIA licenses
 # still apply to the base and SDK. x86_64 only.
 #
 # ORT C++ 1.30.0 is the official CUDA 13 archive. The app's onnxruntime-gpu
 # 1.32.0 wheel does not bundle CUDA: its package metadata targets CUDA 13, and
-# it uses the base image's CUDA 13.x runtime and cuDNN 9. The GPU smoke test
-# (container/smoke_test.py) must pass for both the Python and C++ paths.
+# it uses the base image's CUDA 13.x runtime and cuDNN 9.
 # Build uses the base's existing NVIDIA apt/cuDNN/TensorRT repositories.
 # Build does not mount or execute the repository. Run uses a non-root user.
 
-ARG BASE_IMAGE=ghcr.io/nvidia/deepstream:9.2-samples-multiarch
+ARG BASE_IMAGE=nvcr.io/nvidia/deepstream:9.0-samples-multiarch
 FROM ${BASE_IMAGE}
-ARG DS_CUDA_SERIES=13-2
+ARG DS_CUDA_SERIES=13-1
 USER root
 ENV DEBIAN_FRONTEND=noninteractive
 ARG ORT_VERSION=1.30.0
@@ -62,7 +60,7 @@ RUN set -eu; \
 
 # The base ships the CUDA runtime and NVRTC libraries without their headers.
 # The -dev packages (cuda_runtime.h, nvrtc.h, the driver stub) must match the
-# base's CUDA series (DS_CUDA_SERIES, chosen by container/common.sh). apt may
+# base's CUDA series (DS_CUDA_SERIES, set by container/common.sh). apt may
 # move the runtime to the matching patch level within that series. The DS CMake
 # lookup and the NVRTC preprocess plugin need these headers.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -84,15 +82,13 @@ ENV ORT_ROOT=/opt/ort \
 
 # Do not change the DS base environment or its system packages. --without-pip
 # makes a stray bare `python -m pip` fail instead of touching system packages.
-RUN python3 -m venv --without-pip /opt/face-app \
-    && python3 -m venv --without-pip /opt/face-convert
+RUN python3 -m venv --without-pip /opt/face-app
 RUN curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py \
     && /opt/face-app/bin/python /tmp/get-pip.py 'pip==25.3' \
-    && /opt/face-convert/bin/python /tmp/get-pip.py 'pip==25.3' \
     && rm /tmp/get-pip.py
 
 # Dependency declarations only: no source mount during the image build.
-COPY requirements.txt container/requirements-app.txt container/requirements-convert.txt /tmp/
+COPY requirements.txt container/requirements-app.txt /tmp/
 RUN /opt/face-app/bin/python -m pip install --no-cache-dir --no-deps \
       opencv-contrib-python==5.0.0.93 \
     && /opt/face-app/bin/python -m pip install --no-cache-dir \
@@ -102,16 +98,13 @@ RUN /opt/face-app/bin/python -m pip install --no-cache-dir --no-deps \
     && /opt/face-app/bin/python -m pip install --no-cache-dir --force-reinstall \
       --no-deps opencv-python==5.0.0.93 \
     && /opt/face-app/bin/python -c 'import cv2; info=cv2.getBuildInformation(); assert "Qt" in info or "GTK" in info, "preview cv2 lacks a GUI toolkit"' \
-    && /opt/face-convert/bin/python -m pip install --no-cache-dir -r /tmp/requirements-convert.txt \
     && rm -f /tmp/requirements*.txt
 
 ENV PATH=/opt/face-app/bin:$PATH \
-    FACE_PYTHON=/opt/face-app/bin/python \
-    FACE_CONVERT_PYTHON=/opt/face-convert/bin/python
+    FACE_PYTHON=/opt/face-app/bin/python
 
 # libface_ds.so depends on DeepStream libraries without its own RUNPATH, so the
-# loader needs them in the ld cache. The 9.2 base registers its versioned lib
-# directory; the 9.0 base does not. The versionless symlink works for both.
+# loader needs them in the ld cache. The versionless symlink is used.
 RUN printf '%s\n' /opt/nvidia/deepstream/deepstream/lib \
       /opt/nvidia/deepstream/deepstream/lib/gst-plugins > /etc/ld.so.conf.d/face-deepstream.conf \
     && ldconfig

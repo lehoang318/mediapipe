@@ -25,7 +25,7 @@ MP_FIELDS = ("overall", "capture", "detect", "landmark")
 def pos_msec_to_ns(msec: float) -> int:
     """CAP_PROP_POS_MSEC -> integer ns; -1 when missing/invalid.
 
-    Same conversion as the C++ ONNX Runtime source (onnxruntime/src/source.cpp).
+    Same conversion as the C++ ONNX Runtime source (backends/onnxruntime/src/source.cpp).
     """
     if not math.isfinite(msec) or msec < 0.0:
         return -1

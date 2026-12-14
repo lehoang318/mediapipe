@@ -22,7 +22,7 @@ or, when unavailable, round(index * 1000 / fps); forced strictly increasing
 (the task API requires it). The manifest records the source-faithful value
 pts_ns; the header records which basis was used.
 
-    .venv-eval/bin/python -m eval.runners.mediapipe --config config.json \
+    container/run.sh --python -m eval.runners.mediapipe --config config/config.ini \
         --video clip.mp4 --out-dir runs/X --warmup 30
 """
 

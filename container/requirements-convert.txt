@@ -1,9 +1,0 @@
-# Model conversion and parity checks inside the container; NOT the app runtime.
-# TensorFlow and the CPU-only ONNX Runtime live here, separately from the app's
-# GPU onnxruntime-gpu in /opt/face-app. tools.verify_parity uses CPU inference.
-numpy==2.5.5
-opencv-python-headless==5.0.0.93
-tensorflow-cpu==2.21.0
-tf2onnx==1.17.0
-onnx==1.22.0
-onnxruntime==1.32.0

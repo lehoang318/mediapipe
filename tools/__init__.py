@@ -1,6 +1,5 @@
-"""Model bootstrap and verification tools.
+"""Model preparation and check scripts.
 
-These scripts are only needed when the ONNX files are not already present in
-``pretrained/`` (or to re-verify them); the runtime itself does not import
-them except for the lazy auto-download in ``faceframework.model_store``.
+download_models, convert_to_onnx and verify_parity run on the host from .venv
+(see requirements.txt). The app does not import this package.
 """

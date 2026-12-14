@@ -13,7 +13,7 @@ With --verify-frames the run re-reads the video computing per-frame
 fingerprints (no accuracy/timing artifacts are written; the Python runner
 reads its own frames, so there is no delivered-buffer contract to check).
 
-    python -m eval.runners.ort --config config.json --video clip.mp4 \
+    python -m eval.runners.ort --config config/config.ini --video clip.mp4 \
         --out-dir runs/X --warmup 30
 """
 

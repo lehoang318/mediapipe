@@ -5,7 +5,7 @@
 // --output-width/--output-height (source size, so geometry metrics are not
 // excluded as "scaled"), --no-rotate, --preprocess-lib.
 //
-//   eval_runner_ds --config config.json --video clip.mp4 --out-dir runs/X \
+//   eval_runner_ds --config config/config.ini --video clip.mp4 --out-dir runs/X \
 //       --output-width 1920 --output-height 1080 [--warmup 30] ...
 
 #include <face/config.hpp>
@@ -116,9 +116,6 @@ int main(int argc, char** argv) {
     return 1;
   }
   face::Config config = std::move(loaded.config);
-  for (const std::string& warning : config.warnings) {
-    std::cerr << "[config] " << warning << "\n";
-  }
   config.source.video = opt.video;
   config.source.has_camera = false;
   if (!opt.detector.empty()) config.detector.variant = opt.detector;

@@ -1,6 +1,6 @@
 # Generated from cmake/face_commonConfig.cmake.in — do not edit.
 # Package config for face::common: the shared result/timing/config types,
-# the JSON config parser and the shared SSD anchor math. Relocatable: the
+# the INI config parser and the shared SSD anchor math. Relocatable: the
 # library path is relative to this file's directory.
 if(NOT FACE_COMMON_CONFIG_INCLUDED)
 set(FACE_COMMON_CONFIG_INCLUDED TRUE)

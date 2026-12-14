@@ -1,171 +1,179 @@
 #include <face/config.hpp>
+#include <face/ini.hpp>
 
-#include <nlohmann/json.hpp>
-
+#include <charconv>
 #include <cstdlib>
 #include <fstream>
+#include <regex>
+#include <system_error>
 
 namespace face {
 namespace {
 
-using json = nlohmann::json;
-
 // ---------------------------------------------------------------------------
-// Legacy migration. New keys win; identical values are silent, differing
-// values record a warning. The legacy keys are dropped from the tree so the
-// rest of the parser only sees the new schema.
+// Value conversion. Booleans are exactly "true"/"false"; integers are an
+// optional '-' and digits; numbers are decimal with an optional exponent.
+// An empty value is unset for nullable fields only.
 // ---------------------------------------------------------------------------
-void move_key(json& root, const char* from_sec, const char* from_key,
-              const char* to_sec, const char* to_key,
-              std::vector<std::string>* warnings) {
-  if (!root.contains(from_sec) || !root[from_sec].is_object()) return;
-  if (!root[from_sec].contains(from_key)) return;
-  const json value = root[from_sec][from_key];
-  root[from_sec].erase(from_key);
-  if (!root.contains(to_sec) || !root[to_sec].is_object()) {
-    root[to_sec] = json::object();
-  }
-  if (root[to_sec].contains(to_key)) {
-    if (root[to_sec][to_key] == value) return;  // identical: accepted silently
-    warnings->push_back(std::string(to_sec) + "." + to_key +
-                        " overrides legacy " + from_sec + "." + from_key);
-    return;  // new key wins
-  }
-  root[to_sec][to_key] = value;
+bool parse_integer(const std::string& text, int* out) {
+  if (text.empty()) return false;
+  int value = 0;
+  const char* last = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), last, value);
+  if (result.ec != std::errc() || result.ptr != last) return false;
+  *out = value;
+  return true;
 }
 
-void migrate_legacy(json& root, std::vector<std::string>* warnings) {
-  move_key(root, "video", "fallback_fps", "source", "fallback_fps", warnings);
-  move_key(root, "camera", "fps", "source", "camera_fps", warnings);
-  move_key(root, "deepstream", "timing_max_age_frames", "deepstream",
-           "inflight_max_age_frames", warnings);
+bool parse_number(const std::string& text, double* out) {
+  static const std::regex pattern(
+      R"(-?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?)");
+  if (!std::regex_match(text, pattern)) return false;
+  double value = 0.0;
+  const char* last = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), last, value);
+  if (result.ec != std::errc() || result.ptr != last) return false;
+  *out = value;
+  return true;
+}
+
+std::string trim_spaces(const std::string& text) {
+  const auto begin = text.find_first_not_of(" \t\r");
+  if (begin == std::string::npos) return "";
+  const auto end = text.find_last_not_of(" \t\r");
+  return text.substr(begin, end - begin + 1);
 }
 
 // ---------------------------------------------------------------------------
 // Typed extraction. A missing key keeps the default; a present key with the
 // wrong type is a load error.
 // ---------------------------------------------------------------------------
-class Parser {
+class Reader {
  public:
-  Parser(const json& root, std::string* error)
-      : root_(root), error_(error) {}
+  Reader(const IniSections& sections, std::string* error)
+      : sections_(sections), error_(error) {}
 
   bool fail(const std::string& message) {
     if (error_ && error_->empty()) *error_ = message;
     return false;
   }
 
-  bool section(const char* name, const json** out) {
-    *out = nullptr;
-    if (!root_.contains(name)) return true;
-    if (!root_[name].is_object()) {
-      return fail(std::string("config section \"") + name + "\" must be an object");
-    }
-    *out = &root_[name];
+  bool string_field(const char* sec, const char* key, std::string* out) {
+    const std::string* raw = find(sec, key);
+    if (!raw) return true;
+    *out = *raw;
     return true;
   }
 
-  bool string_field(const json& obj, const char* name, std::string* out) {
-    if (!obj.contains(name)) return true;
-    if (!obj[name].is_string()) {
-      return fail(std::string("\"") + name + "\" must be a string");
-    }
-    *out = obj[name].get<std::string>();
+  // An empty value is unset.
+  bool nullable_string_field(const char* sec, const char* key, std::string* out) {
+    const std::string* raw = find(sec, key);
+    if (!raw || raw->empty()) return true;
+    *out = *raw;
     return true;
   }
 
-  // JSON null leaves *out untouched and reports "absent" through *set.
-  bool nullable_string_field(const json& obj, const char* name, std::string* out,
-                             bool* set) {
-    *set = false;
-    if (!obj.contains(name) || obj[name].is_null()) return true;
-    if (!obj[name].is_string()) {
-      return fail(std::string("\"") + name + "\" must be a string or null");
+  bool bool_field(const char* sec, const char* key, bool* out) {
+    const std::string* raw = find(sec, key);
+    if (!raw) return true;
+    if (*raw == "true") {
+      *out = true;
+    } else if (*raw == "false") {
+      *out = false;
+    } else {
+      return fail(name(sec, key) + " must be true or false");
     }
-    *out = obj[name].get<std::string>();
-    *set = true;
     return true;
   }
 
-  bool bool_field(const json& obj, const char* name, bool* out) {
-    if (!obj.contains(name)) return true;
-    if (!obj[name].is_boolean()) {
-      return fail(std::string("\"") + name + "\" must be a boolean");
+  bool int_field(const char* sec, const char* key, int* out) {
+    const std::string* raw = find(sec, key);
+    if (!raw) return true;
+    if (!parse_integer(*raw, out)) {
+      return fail(name(sec, key) + " must be an integer");
     }
-    *out = obj[name].get<bool>();
     return true;
   }
 
-  bool int_field(const json& obj, const char* name, int* out) {
-    if (!obj.contains(name)) return true;
-    if (!obj[name].is_number_integer()) {
-      return fail(std::string("\"") + name + "\" must be an integer");
+  bool number_field(const char* sec, const char* key, double* out) {
+    const std::string* raw = find(sec, key);
+    if (!raw) return true;
+    if (!parse_number(*raw, out)) {
+      return fail(name(sec, key) + " must be a number");
     }
-    *out = obj[name].get<int>();
     return true;
   }
 
-  bool number_field(const json& obj, const char* name, double* out) {
-    if (!obj.contains(name)) return true;
-    if (!obj[name].is_number()) {
-      return fail(std::string("\"") + name + "\" must be a number");
-    }
-    *out = obj[name].get<double>();
-    return true;
-  }
-
-  bool float_field(const json& obj, const char* name, float* out) {
+  bool float_field(const char* sec, const char* key, float* out) {
     double value = 0.0;
-    if (!number_field(obj, name, &value)) return false;
-    if (obj.contains(name)) *out = static_cast<float>(value);
+    if (!find(sec, key)) return true;
+    if (!number_field(sec, key, &value)) return false;
+    *out = static_cast<float>(value);
     return true;
   }
 
-  // Integer-or-null; sets *set when a non-null integer is present.
-  bool nullable_int_field(const json& obj, const char* name, int* out,
-                          bool* set) {
+  // Integer; *set reports whether a non-empty value was read.
+  bool nullable_int_field(const char* sec, const char* key, int* out, bool* set) {
     *set = false;
-    if (!obj.contains(name) || obj[name].is_null()) return true;
-    if (!obj[name].is_number_integer()) {
-      return fail(std::string("\"") + name + "\" must be an integer or null");
+    const std::string* raw = find(sec, key);
+    if (!raw || raw->empty()) return true;
+    if (!parse_integer(*raw, out)) {
+      return fail(name(sec, key) + " must be an integer or empty");
     }
-    *out = obj[name].get<int>();
     *set = true;
     return true;
   }
 
-  // Float-or-null; sets *set when a non-null number is present.
-  bool nullable_number_field(const json& obj, const char* name, double* out,
+  // Number; *set reports whether a non-empty value was read.
+  bool nullable_number_field(const char* sec, const char* key, double* out,
                              bool* set) {
     *set = false;
-    if (!obj.contains(name) || obj[name].is_null()) return true;
-    if (!obj[name].is_number()) {
-      return fail(std::string("\"") + name + "\" must be a number or null");
+    const std::string* raw = find(sec, key);
+    if (!raw || raw->empty()) return true;
+    if (!parse_number(*raw, out)) {
+      return fail(name(sec, key) + " must be a number or empty");
     }
-    *out = obj[name].get<double>();
     *set = true;
     return true;
   }
 
-  bool string_array_field(const json& obj, const char* name,
-                          std::vector<std::string>* out) {
-    if (!obj.contains(name)) return true;
-    if (!obj[name].is_array()) {
-      return fail(std::string("\"") + name + "\" must be an array of strings");
-    }
+  // Comma-separated names; an empty value is an empty list.
+  bool list_field(const char* sec, const char* key,
+                  std::vector<std::string>* out) {
+    const std::string* raw = find(sec, key);
+    if (!raw) return true;
     std::vector<std::string> values;
-    for (const json& item : obj[name]) {
-      if (!item.is_string()) {
-        return fail(std::string("\"") + name + "\" must be an array of strings");
+    if (!raw->empty()) {
+      std::string::size_type start = 0;
+      while (true) {
+        const auto comma = raw->find(',', start);
+        const std::string item = trim_spaces(raw->substr(
+            start, comma == std::string::npos ? std::string::npos : comma - start));
+        if (item.empty()) {
+          return fail(name(sec, key) + " must be a comma-separated list of names");
+        }
+        values.push_back(item);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
       }
-      values.push_back(item.get<std::string>());
     }
     *out = std::move(values);
     return true;
   }
 
  private:
-  const json& root_;
+  static std::string name(const char* sec, const char* key) {
+    return std::string(sec) + "." + key;
+  }
+
+  const std::string* find(const char* sec, const char* key) const {
+    const auto section = sections_.find(sec);
+    if (section == sections_.end()) return nullptr;
+    const auto value = section->second.find(key);
+    return value == section->second.end() ? nullptr : &value->second;
+  }
+
+  const IniSections& sections_;
   std::string* error_;
 };
 
@@ -173,16 +181,11 @@ std::string describe(const std::string& path) {
   return path.empty() ? std::string("config") : "config " + path;
 }
 
-bool parse_stream(std::istream& in, json* root, std::string* error,
+bool parse_stream(std::istream& in, IniSections* sections, std::string* error,
                   const std::string& path) {
-  try {
-    *root = json::parse(in);
-  } catch (const json::parse_error& e) {
-    *error = describe(path) + ": invalid JSON: " + e.what();
-    return false;
-  }
-  if (!root->is_object()) {
-    *error = describe(path) + ": root must be a JSON object";
+  std::string message;
+  if (!ParseIni(in, sections, &message)) {
+    *error = describe(path) + ": invalid INI: " + message;
     return false;
   }
   return true;
@@ -196,10 +199,10 @@ bool ValidateConfig(const Config& config, std::string* error) {
     return false;
   };
   if (config.pretrained_dir.empty()) {
-    return fail("pretrained_dir must not be empty");
+    return fail("models.pretrained_dir must not be empty");
   }
   const char* model_names[] = {"models.detector_near", "models.detector_far",
-                              "models.landmarker", "models.face_landmarker_task"};
+                               "models.landmarker", "models.face_landmarker_task"};
   const std::string* model_values[] = {
       &config.models.detector_near, &config.models.detector_far,
       &config.models.landmarker, &config.models.face_landmarker_task};
@@ -267,7 +270,7 @@ bool ValidateConfig(const Config& config, std::string* error) {
 
 LoadResult LoadConfig(const std::string& path) {
   LoadResult result;
-  json root = json::object();
+  IniSections sections;
   std::string config_path;
 
   if (!path.empty()) {
@@ -283,22 +286,23 @@ LoadResult LoadConfig(const std::string& path) {
       result.error = "cannot read " + config_path;
       return result;
     }
-    if (!parse_stream(in, &root, &result.error, config_path)) return result;
+    if (!parse_stream(in, &sections, &result.error, config_path)) return result;
   } else {
-    // Default lookup: $FACE_REPO_ROOT/config.json, then ./config.json, then
-    // built-in defaults. There is no compiled-in repository root.
+    // Default lookup: $FACE_REPO_ROOT/config/config.ini, then
+    // ./config/config.ini, then built-in defaults. There is no compiled-in
+    // repository root.
     std::error_code ec;
     if (const char* repo_root = std::getenv("FACE_REPO_ROOT");
         repo_root && *repo_root) {
       const auto candidate =
-          std::filesystem::path(repo_root) / "config.json";
+          std::filesystem::path(repo_root) / "config" / "config.ini";
       if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
         config_path = candidate.string();
       }
     }
     if (config_path.empty() &&
-        std::filesystem::is_regular_file("config.json", ec) && !ec) {
-      config_path = std::filesystem::absolute("config.json", ec).string();
+        std::filesystem::is_regular_file("config/config.ini", ec) && !ec) {
+      config_path = std::filesystem::absolute("config/config.ini", ec).string();
     }
     if (!config_path.empty()) {
       std::ifstream in(config_path);
@@ -306,40 +310,33 @@ LoadResult LoadConfig(const std::string& path) {
         result.error = "cannot read " + config_path;
         return result;
       }
-      if (!parse_stream(in, &root, &result.error, config_path)) return result;
+      if (!parse_stream(in, &sections, &result.error, config_path)) return result;
     }
   }
 
   Config& config = result.config;
-  migrate_legacy(root, &config.warnings);
-  Parser parser(root, &result.error);
+  Reader reader(sections, &result.error);
 
-  const json* section = nullptr;
-  if (!parser.section("models", &section)) return result;
-  const json models = section ? *section : json::object();
-  if (!parser.string_field(models, "detector_near", &config.models.detector_near) ||
-      !parser.string_field(models, "detector_far", &config.models.detector_far) ||
-      !parser.string_field(models, "landmarker", &config.models.landmarker) ||
-      !parser.string_field(models, "face_landmarker_task",
+  if (!reader.string_field("models", "pretrained_dir", &config.pretrained_dir) ||
+      !reader.string_field("models", "detector_near", &config.models.detector_near) ||
+      !reader.string_field("models", "detector_far", &config.models.detector_far) ||
+      !reader.string_field("models", "landmarker", &config.models.landmarker) ||
+      !reader.string_field("models", "face_landmarker_task",
                            &config.models.face_landmarker_task)) {
     return result;
   }
-  if (!parser.section("detector", &section)) return result;
-  const json detector = section ? *section : json::object();
-  if (!parser.string_field(detector, "variant", &config.detector.variant)) {
+  if (!reader.string_field("detector", "variant", &config.detector.variant)) {
     return result;
   }
-  if (!parser.section("face", &section)) return result;
-  const json face = section ? *section : json::object();
   double confidence = 0.0;
   bool confidence_set = false;
-  if (!parser.float_field(face, "min_score", &config.face.min_score) ||
-      !parser.float_field(face, "nms_iou", &config.face.nms_iou) ||
-      !parser.nullable_number_field(face, "min_detection_confidence",
+  if (!reader.float_field("face", "min_score", &config.face.min_score) ||
+      !reader.float_field("face", "nms_iou", &config.face.nms_iou) ||
+      !reader.nullable_number_field("face", "min_detection_confidence",
                                     &confidence, &confidence_set) ||
-      !parser.float_field(face, "min_face_presence_confidence",
+      !reader.float_field("face", "min_face_presence_confidence",
                           &config.face.min_face_presence_confidence) ||
-      !parser.float_field(face, "min_tracking_confidence",
+      !reader.float_field("face", "min_tracking_confidence",
                           &config.face.min_tracking_confidence)) {
     return result;
   }
@@ -347,54 +344,41 @@ LoadResult LoadConfig(const std::string& path) {
     config.face.has_min_detection_confidence = true;
     config.face.min_detection_confidence = static_cast<float>(confidence);
   }
-  if (!parser.section("source", &section)) return result;
-  const json source = section ? *section : json::object();
-  bool video_set = false;
   int camera = -1;
-  if (!parser.nullable_string_field(source, "video", &config.source.video,
-                                    &video_set) ||
-      !parser.nullable_int_field(source, "camera", &camera,
+  if (!reader.nullable_string_field("source", "video", &config.source.video) ||
+      !reader.nullable_int_field("source", "camera", &camera,
                                  &config.source.has_camera) ||
-      !parser.number_field(source, "fallback_fps", &config.source.fallback_fps) ||
-      !parser.number_field(source, "camera_fps", &config.source.camera_fps) ||
-      !parser.bool_field(source, "pace", &config.source.pace)) {
+      !reader.number_field("source", "fallback_fps", &config.source.fallback_fps) ||
+      !reader.number_field("source", "camera_fps", &config.source.camera_fps) ||
+      !reader.bool_field("source", "pace", &config.source.pace)) {
     return result;
   }
   if (config.source.has_camera) config.source.camera = camera;
-  if (!parser.section("runtime", &section)) return result;
-  const json runtime = section ? *section : json::object();
-  if (!parser.int_field(runtime, "gpu_id", &config.runtime.gpu_id) ||
-      !parser.string_array_field(runtime, "providers", &config.runtime.providers) ||
-      !parser.bool_field(runtime, "timing", &config.runtime.timing) ||
-      !parser.bool_field(runtime, "debug_timing", &config.runtime.debug_timing) ||
-      !parser.bool_field(runtime, "deliver_frames",
+  if (!reader.int_field("runtime", "gpu_id", &config.runtime.gpu_id) ||
+      !reader.list_field("runtime", "providers", &config.runtime.providers) ||
+      !reader.bool_field("runtime", "timing", &config.runtime.timing) ||
+      !reader.bool_field("runtime", "debug_timing", &config.runtime.debug_timing) ||
+      !reader.bool_field("runtime", "deliver_frames",
                          &config.runtime.deliver_frames)) {
     return result;
   }
-  if (!parser.section("deepstream", &section)) return result;
-  const json deepstream = section ? *section : json::object();
-  if (!parser.int_field(deepstream, "output_width",
+  if (!reader.int_field("deepstream", "output_width",
                         &config.deepstream.output_width) ||
-      !parser.int_field(deepstream, "output_height",
+      !reader.int_field("deepstream", "output_height",
                         &config.deepstream.output_height) ||
-      !parser.bool_field(deepstream, "rotate_landmarks",
+      !reader.bool_field("deepstream", "rotate_landmarks",
                          &config.deepstream.rotate_landmarks) ||
-      !parser.string_field(deepstream, "preprocess_lib_path",
+      !reader.string_field("deepstream", "preprocess_lib_path",
                            &config.deepstream.preprocess_lib_path) ||
-      !parser.int_field(deepstream, "stall_timeout_ms",
+      !reader.int_field("deepstream", "stall_timeout_ms",
                         &config.deepstream.stall_timeout_ms) ||
-      !parser.int_field(deepstream, "inflight_max_age_frames",
+      !reader.int_field("deepstream", "inflight_max_age_frames",
                         &config.deepstream.inflight_max_age_frames) ||
-      !parser.int_field(deepstream, "inflight_max_entries",
+      !reader.int_field("deepstream", "inflight_max_entries",
                         &config.deepstream.inflight_max_entries)) {
     return result;
   }
-  if (!parser.section("display", &section)) return result;
-  const json display = section ? *section : json::object();
-  if (!parser.string_field(display, "window", &config.display.window)) {
-    return result;
-  }
-  if (!parser.string_field(root, "pretrained_dir", &config.pretrained_dir)) {
+  if (!reader.string_field("display", "window", &config.display.window)) {
     return result;
   }
 

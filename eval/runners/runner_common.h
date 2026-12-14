@@ -27,7 +27,7 @@
 #include <face_eval/fifo.hpp>
 #include <face_eval/frame_hash.hpp>
 
-#include "baseline_meta.h"  // tools/: sha256_file + json_escape (tool-side)
+#include "json_util.h"  // sha256_file + json_escape
 
 #include <chrono>
 #include <cstdint>
@@ -154,7 +154,7 @@ struct RunnerMeta {
 // --- record serializers (schema shared with the Python runners) ----------
 
 inline std::string escape(const std::string& s) {
-  return baseline_meta::json_escape(s);
+  return json_util::json_escape(s);
 }
 
 // One frame's accuracy payload, kept compact between the measured loop and
@@ -600,7 +600,7 @@ int RunEvalMain(const RunOptions& opt, Backend& backend,
     for (const auto& [role, path] : meta.models) {
       if (!first) accuracy << ",";
       accuracy << "\"" << escape(role) << "\":{\"path\":\"" << escape(path)
-               << "\",\"sha256\":\"" << baseline_meta::sha256_file(path)
+               << "\",\"sha256\":\"" << json_util::sha256_file(path)
                << "\"}";
       first = false;
     }

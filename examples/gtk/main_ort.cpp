@@ -49,9 +49,6 @@ int main(int argc, char** argv) {
     return 1;
   }
   face::Config config = std::move(loaded.config);
-  for (const std::string& warning : config.warnings) {
-    std::cerr << "[config] " << warning << "\n";
-  }
 
   std::string error;
   if (!face_gtk::prepare_config(opt, "ort", &config, &error)) {

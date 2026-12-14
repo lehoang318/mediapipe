@@ -1,8 +1,8 @@
 # AGENTS.md
 
 MediaPipe face detection + 478-point landmarks reimplemented in Python on ONNX
-Runtime, plus two separately installable C++17 backends (`onnxruntime/`,
-`deepstream/`) over a shared contract in `common/`. `README.md` is the user
+Runtime, plus two separately installable C++17 backends (`backends/onnxruntime/`,
+`backends/deepstream/`) over a shared contract in `common/`. `README.md` is the user
 manual; this file is the agent cheat sheet.
 
 ## Layout and flow
@@ -11,22 +11,22 @@ manual; this file is the agent cheat sheet.
   anchors, sigmoid + weighted NMS, 1.5x rotated ROI crop, landmark projection.
   Its APIs take **RGB**; `pipeline.py` converts the BGR frames OpenCV returns.
 - `faceframework/pipeline.py` (`BiggestFacePipeline`) selects the largest face
-  above threshold and runs CUDA then CPU providers. The single-image CLI
-  constructs `FacePipeline` directly, so it is CPU-only.
+  above threshold and runs CUDA then CPU providers. `FacePipeline` used
+  directly is CPU-only.
 - `main.py` + `faceframework/app.py` is the video/camera display loop. It always
-  calls `cv2.imshow`, so the Python app has no headless mode; the C++ CLIs are
-  headless.
+  calls `cv2.imshow`, so the Python app has no headless mode. The C++ backends
+  run headless only through the eval runners.
 - `common/` (`face::common`) holds the shared `face::Result`/`FrameTiming`/
-  `Config` contract, the JSON config parser (vendored nlohmann/json under
-  `third_party/`) and the shared SSD anchor math (`common/src/anchors.cpp`).
+  `Config` contract, the INI config parser (`common/src/ini.cpp`) and the
+  shared SSD anchor math (`common/src/anchors.cpp`).
   Both backends link it. Statistics/warm-up/sample storage stay OUT of the
   backend libraries: `eval/` owns the bounded collector (`face::eval_fifo`).
-- `onnxruntime/` (`face::ort`, `FaceOrt`) mirrors the Python algorithm: video
+- `backends/onnxruntime/` (`face::ort`, `FaceOrt`) mirrors the Python algorithm: video
   or camera source, `init()/process()/configure()/request_stop()/deinit()`,
   tri-state stage timings, optional owned BGR frame delivery. Its decode math
   (`src/decode.cpp`) and `src/face_pipeline.cpp` are byte-parity with the
-  pre-restructure port; the baseline gate proves it.
-- `deepstream/` (`face::ds`, `FaceDs`) runs both models through DeepStream
+  pre-restructure port.
+- `backends/deepstream/` (`face::ds`, `FaceDs`) runs both models through DeepStream
   `nvinfer` (detector primary, landmarker secondary). The landmarker is fed by
   `nvdspreprocess` plus `libface_ds_preprocess.so`, which samples the rotated
   square the reference landmarker sees (side `max(1.5x width, 1.5x height)`)
@@ -46,20 +46,16 @@ manual; this file is the agent cheat sheet.
   the ONNX input size: 128 -> near range / 896 anchors, 192 -> far range /
   2304 anchors. `--detector far` only selects the model file; it does not
   change decoding code.
-- `tools/` holds the C++ CLIs (`face_ort_cli`, `face_ds_cli`), the shared
-  `render.{h,cpp}` annotation code, the parity tooling and the Python model
-  scripts. `tests/` holds deterministic fixtures, parity baselines and the
-  installed-tree consumers. `container/` wraps host (ORT) and container (DS)
-  builds/runs. The CLIs print bounded timing summaries through
-  `face::eval_fifo` (the retired `tools/cli_stats.h` was replaced by it).
+- `tools/` holds the host model scripts (download, tflite-to-ONNX conversion,
+  parity). `container/` wraps host (ORT) and container (DS) builds/runs. `eval/runners/json_util.h` holds the SHA-256 and JSON escaping
+  the eval runners use.
 - `eval/` is the four-way evaluation: `run.py` orchestrates `py_mp`
   (MediaPipe reference), `py_ort`, `cpp_ort` (`eval_runner_ort`) and
   `cpp_ds` (`eval_runner_ds`) as separate processes in the SAME project
   image; the host wrapper only launches that image. `collector.py`/
   `framehash.py` mirror the C++ `face_eval` headers bit-for-bit;
   `alignment.py` + `metrics.py` + `report.py` produce
-  `runs/<run_id>/summary.{json,md}`. `eval/selftest.py` covers alignment/metrics
-  logic with synthetic frames.
+  `runs/<run_id>/summary.{json,md}`.
 - `examples/gtk/` is the GTK4 display example (iteration 3): one shared UI
   module (`ui.{h,cpp}`, GtkApplication + GtkPicture + GtkShortcutController +
   `g_idle_add`) and two backend binaries (`face_gtk_ort` links `face::ort`,
@@ -71,11 +67,11 @@ manual; this file is the agent cheat sheet.
   main loop in `join()`). `FACE_BUILD_GTK` is AUTO/ON/OFF; the host lacks
   GTK4 on the host, so the binaries build in the unified project image
   (`container/build.sh --gtk`) and install to `build/install-gtk/bin`
-  (kept apart from the headless `build/install`).
-  `config.gtk-ort.json` / `config.gtk-ds.json` are the ready-to-use
+  (kept apart from `build/install`). `examples/gtk/render.{h,cpp}` holds the
+  OpenCV overlay and HUD drawing; only the GTK example uses it.
+  `config/config.gtk-ort.ini` / `config/config.gtk-ds.ini` are the ready-to-use
   per-binary configs (`gtk.backend`; everything else from the defaults).
-  `container/Dockerfile.xtest` is a verification-only helper (xdotool +
-  screenshot tools); synthetic X key injection does not reach GTK4 apps in
+  Synthetic X key injection was tried and does not reach GTK4 apps in
   this environment (verified with a minimal probe), so Ctrl+W /
   close-request cannot be driven from tests here — the other termination
   triggers (SIGINT/SIGTERM/EOS/max-frames/errors) cover the same guarded
@@ -84,50 +80,35 @@ manual; this file is the agent cheat sheet.
 ## Commands
 
 ```bash
-# Docker-only: host needs Docker, NVIDIA driver and Container Toolkit.
-container/build.sh --gtk                 # image, both backends, CLIs, eval runners, GTK
-container/build.sh --models --test-image # official models + portrait.jpg
-container/build.sh --convert             # tflite -> ONNX in the conversion env
-container/run.sh --tools -m tools.verify_parity   # conversion env (TF + CPU ORT)
+# Docker-only: host needs Docker, NVIDIA driver 590.48.01 and Container Toolkit.
+# DeepStream base is fixed to 9.0 (image faceframework-all:ds9.0), see common.sh.
+container/build.sh --gtk                 # image, both backends, eval runners, GTK
+container/build.sh --models               # official models
+.venv/bin/python -m tools.convert_to_onnx  # or: container/build.sh --convert (host)
+.venv/bin/python -m tools.verify_parity     # host, CPU inference (TF + ORT from requirements.txt)
 
 # Python display app; --camera 0 also works; --far selects full range
 container/run.sh --app --video clip.mp4
 
-# Headless single-image run + keypoint/landmark consistency check
-container/run.sh --python -m faceframework.face_pipeline --image pretrained/portrait.jpg \
-  --out build/annotated.jpg --json build/result.json --show-check
-
 # Both C++ backends run in the SAME project image (no host execution):
-container/run.sh --backend ort --video clip.mp4 --timing
-container/run.sh --backend ds --video clip.mp4 --timing
-container/run.sh --gtk --backend ort --config config.gtk-ort.json --video clip.mp4
-container/run.sh --gtk --backend ds --config config.gtk-ds.json --video clip.mp4
+container/run.sh --gtk --backend ort --config config/config.gtk-ort.ini --video clip.mp4
+container/run.sh --gtk --backend ds --config config/config.gtk-ds.ini --video clip.mp4
 # gtk.backend must match the binary; installs stay in build/install-gtk.
 
-# Existing checks and installed consumers, all inside Docker:
-container/test.sh --quick               # selftest + config parity
-container/test.sh                       # also CLI/eval-runner checks
-# deterministic fixture generation through the image Python:
-container/run.sh --python tests/fixtures/make_clips.py
-container/run.sh --python tools/compare_baseline.py tests/baselines/<clip>/<name>.json new.json
-
 # Four-way evaluation: all four runners are separate processes in one image.
-container/run.sh --eval --config eval/configs/eval.json --video clip.mp4 \
-  --approaches py_mp,py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
+container/run.sh --eval --config eval/eval.json --video clip.mp4 \
+  --approaches py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
 ```
 
 - `pretrained/` is generated and gitignored. Prepare it explicitly with
-  `container/build.sh --models --test-image` and `--convert`; the Docker
-  workflow does not rely on installing TensorFlow into the app environment.
-  The conversion environment is separate from the app's Python ORT wheel.
+  `container/build.sh --models` and `--convert` on the host. The
+  Docker image has no TensorFlow; only the app's Python ORT wheel is installed.
 - Keep full `opencv-python` (not `opencv-python-headless`): the preview needs
   the Qt GUI build.
-- `container/Dockerfile.all` pins the DeepStream base and downloads the
-  official C++ ORT CUDA 13 archive with a checksum check. The Python ORT
-  wheel targets CUDA 13 and bundles no CUDA libraries; it uses the base
-  image's system CUDA 13.2 and cuDNN 9. `container/smoke_test.py` checks
-  actual GPU inference in the app Python ORT environment and in C++; the
-  conversion environment has CPU-only ORT by design.
+- `container/Dockerfile.all` pins the DeepStream 9.0 base (the only supported
+  DS version) and downloads the official C++ ORT CUDA 13 archive with a
+  checksum check. The Python ORT wheel targets CUDA 13 and bundles no CUDA
+  libraries; it uses the base image's CUDA 13.1 and cuDNN 9.
 - Direct CMake still defaults ORT/OpenCV to `$HOME/.local`, but the supported
   Docker workflow passes `-DORT_ROOT=/opt/ort` and `-DOpenCV_DIR=...`.
   `FACE_BUILD_DS` is AUTO/ON/OFF; `FACE_DS_SHARED` (ON) controls shared vs
@@ -139,35 +120,24 @@ container/run.sh --eval --config eval/configs/eval.json --video clip.mp4 \
 - `tools.verify_parity` needs both the tflite and ONNX files side by side.
   Source weights are fp16, so max abs differences around `1e-4` (detectors) and
   `1e-3` (landmarker) are expected, not regressions.
-- `tools/compare_baseline.py` is the restructure gate: baseline JSONs in
-  `tests/baselines/` were captured with the removed pre-restructure CLIs.
-  Expected: identical face counts, <=1e-2 px box/keypoint/landmark deltas,
-  <=1e-3 score deltas. The measured DeepStream noise floor is zero
-  (`tests/baselines/noise_floor.json`).
-- There is no pytest/lint/typecheck/CI on `main`. `tests/` holds fixtures,
-  baselines and consumer programs (plus a stale ignored `.pyc`); the consumers
-  are ad-hoc binaries, not a test suite. The one scripted check is
-  `eval/selftest.py` (synthetic alignment/metrics/collector logic, run with
-  `container/test.sh` with the image Python). Do not invent other test commands.
-- TSan: the sanitizer-instrumented ORT stress binary is unstable in this
-  environment ("unexpected memory mapping" FATALs); the unsanitized stress
-  build (`tests/consumer/tsan_configure.cpp`) is the reliable check.
+- No recorded CLI captures are tracked. Regression checks are the four-way
+  evaluation (`runs/<run_id>/summary.md`).
+- There is no test suite, pytest, lint, typecheck or CI on `main`. Do not
+  invent test commands.
 
 ## Gotchas
 
 - Detection post-processing is a deliberate MediaPipe port. Keep affine
   letterbox/ROI math in floats (rounding content sizes changes scores), run
   weighted NMS before projecting boxes, and keep the 1.5x ROI expansion. Small
-  "cleanups" here alter detections. The ORT decode (`onnxruntime/src/
-  decode.cpp`) and the DS decode (`deepstream/src/decode.cpp`) are separate
-  copies of the same math; keep them in sync and re-run the baseline gate.
-- `config.json` is merged over defaults in both `faceframework/config.py` and
-  `common/src/config.cpp` (same rules, cross-checked by
-  `tools/check_config_parity.py`). Relative paths resolve against the **config
+  "cleanups" here alter detections. The ORT decode (`backends/onnxruntime/src/
+  decode.cpp`) and the DS decode (`backends/deepstream/src/decode.cpp`) are separate
+  copies of the same math; keep them in sync and check with the four-way
+  evaluation.
+- `config/config.ini` is merged over defaults in both `faceframework/config.py` and
+  `common/src/config.cpp` (same rules). Relative paths resolve against the **config
   file's directory** (not the CWD): a config copy in `build/` resolves
-  `pretrained_dir` under `build/`. Legacy keys (`video.fallback_fps`,
-  `camera.fps`, `deepstream.timing_max_age_frames`) migrate to `source.*` /
-  `deepstream.inflight_*`; the new key wins with a warning. `FACE_REPO_ROOT`
+  `pretrained_dir` under `build/`. `FACE_REPO_ROOT`
   only affects the C++ default-config lookup.
 - `main.py` sets `QT_QPA_FONTDIR` before importing `cv2` because the
   opencv-python Qt GUI bundles no fonts. Preserve that import order.
@@ -232,7 +202,8 @@ container/run.sh --eval --config eval/configs/eval.json --video clip.mp4 \
   atomic rename (works because the run directory is host-owned); a plain
   in-place rewrite would fail with EACCES.
 - Evaluation contract details (`eval/`): the four approaches are named
-  `py_mp`/`py_ort`/`cpp_ort`/`cpp_ds` (`mp` is an orchestrator alias); each
+  `py_mp`/`py_ort`/`cpp_ort`/`cpp_ds`. `py_mp` always runs and is not listed in
+  `--approaches`, which takes only the candidates; each
   runner writes `<approach>.jsonl` + `<approach>.frames.jsonl` +
   `<approach>.timing.json` into `--out-dir` and buffers accuracy lines in
   memory so serialization stays out of the steady wall span. The accuracy
@@ -249,7 +220,7 @@ container/run.sh --eval --config eval/configs/eval.json --video clip.mp4 \
   approaches. Content fallback pairing is allowed only when timestamps are
   unavailable or unreliable; two trustworthy timestamp sets make the PTS
   gate authoritative. `face_eval` headers
-  are reused by the CLIs, so keep `eval/` configured unconditionally in the
+  are reused by the eval runners, so keep `eval/` configured unconditionally in the
   root CMake even with `FACE_BUILD_EVAL=OFF`. MediaPipe timestamps are forced
   strictly increasing for the task API; the manifest keeps the source-faithful
   `pts_ns` and the header reports the basis (`pts_source`).
@@ -282,9 +253,9 @@ container/run.sh --eval --config eval/configs/eval.json --video clip.mp4 \
   rational from `VIDIOC_G_PARM`, falling back to `source.camera_fps`) +
   `nvstreammux live-source=1` with a one-frame `batched-push-timeout`; file
   sources keep
-  `nvurisrcbin` + `live-source=0` and stay baseline-gated. The probe uses
+  `nvurisrcbin` + `live-source=0`, the path the eval and headless DS runs cover. The probe uses
   `device_caps` when the driver reports per-device capabilities and requires
-  `V4L2_CAP_VIDEO_CAPTURE` + `V4L2_CAP_STREAMING`. `face_ds_cli --camera`
+  `V4L2_CAP_VIDEO_CAPTURE` + `V4L2_CAP_STREAMING`. `face_gtk_ds --camera`
   and `init()` fail with `last_error()` for a missing device. The pre-mux PTS
   queue is pushed and popped on different GStreamer streaming threads; every
   access is mutex-guarded.

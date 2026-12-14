@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """End-to-end face detection + 478-point face landmarks using the ONNX models.
 
 Replicates the MediaPipe Tasks pipeline in pure Python + ONNX Runtime:
@@ -25,16 +24,8 @@ Replicates the MediaPipe Tasks pipeline in pure Python + ONNX Runtime:
 
 The detector model variant is inferred from the ONNX input shape, so passing
 blaze_face_full_range.onnx automatically selects the full-range anchors.
-
-Usage:
-    python -m faceframework.face_pipeline --image pretrained/portrait.jpg \
-        --out annotated.jpg --json result.json [--show-check]
-    python -m faceframework.face_pipeline --image img.jpg \
-        --detector pretrained/blaze_face_full_range.onnx
 """
 
-import argparse
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,7 +34,6 @@ import numpy as np
 import onnxruntime as ort
 
 DET_SIZE = 128
-MODELS_DIR = Path(__file__).resolve().parent.parent / "pretrained"
 LMK_SIZE = 256
 
 # Detector variants, keyed by square ONNX input size. Faithful ports of the
@@ -76,13 +66,6 @@ ROI_SCALE_Y = 1.5
 ROTATION_START_KEYPOINT = 0
 ROTATION_END_KEYPOINT = 1
 ROTATION_TARGET_ANGLE = 0.0
-
-# Face mesh landmark indices for the self-check: outer eye corners,
-# nose tip, inner lip center.
-EYE_OUTER = {"left": 263, "right": 33}
-NOSE_TIP = 1
-LIP_CENTER = 14
-
 
 def normalize_radians(angle: float) -> float:
     return angle - 2 * np.pi * np.floor((angle - (-np.pi)) / (2 * np.pi))
@@ -413,94 +396,3 @@ class FacePipeline:
     def landmarks(self, image_rgb: np.ndarray) -> list[FaceResult]:
         return [self.landmark_single(image_rgb, det)
                 for det in self.detect(image_rgb)]
-
-
-# ------------------------------------------------------------------ helpers
-
-def draw_result(image_bgr: np.ndarray, res: FaceResult) -> np.ndarray:
-    out = image_bgr.copy()
-    x, y, bw, bh = (int(round(v)) for v in res.box)
-    cv2.rectangle(out, (x, y), (x + bw, y + bh), (0, 200, 0), 2)
-    cv2.putText(out, f"{res.score:.2f}", (x, max(12, y - 6)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 0), 1)
-    for kx, ky in res.keypoints:
-        cv2.circle(out, (int(round(kx)), int(round(ky))), 3, (0, 140, 255), -1)
-    for lx, ly, _ in res.landmarks:
-        cv2.circle(out, (int(round(lx)), int(round(ly))), 1, (0, 220, 255), -1)
-    return out
-
-
-def self_check(res: FaceResult) -> dict:
-    """Compare detector keypoints with the corresponding mesh landmarks.
-    BlazeFace keypoints: [right eye, left eye, nose, mouth, right ear, left ear]
-    (subject-relative). Mesh: 33/263 outer eye corners, 1 nose tip, 14 inner
-    lip center. The detector's eye keypoints sit slightly outside the mesh
-    corners, so ~10 px on a 250 px face is the expected agreement."""
-    lms = res.landmarks
-    pairs = [(0, EYE_OUTER["right"]), (1, EYE_OUTER["left"]),
-             (2, NOSE_TIP), (3, LIP_CENTER)]
-    dists = {}
-    for kp, lm in pairs:
-        d = float(np.hypot(*(res.keypoints[kp][:2] - lms[lm][:2])))
-        dists[f"kp{kp}_lm{lm}"] = round(d, 2)
-    return dists
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--detector", default=str(MODELS_DIR / "blaze_face_short_range.onnx"))
-    parser.add_argument("--landmarker", default=str(MODELS_DIR / "face_landmarks_detector.onnx"))
-    parser.add_argument("--image", required=True)
-    parser.add_argument("--out", default=None, help="save annotated image here")
-    parser.add_argument("--json", default=None, help="save results as json")
-    parser.add_argument("--num-faces", type=int, default=None)
-    parser.add_argument("--min-det-conf", type=float, default=MIN_DETECTION_CONFIDENCE)
-    parser.add_argument("--nms-iou", type=float, default=MIN_SUPPRESSION_THRESHOLD)
-    parser.add_argument("--show-check", action="store_true",
-                        help="print detector-keypoint vs landmark distances")
-    args = parser.parse_args()
-
-    image_bgr = cv2.imread(args.image)
-    if image_bgr is None:
-        raise SystemExit(f"error: cannot read image {args.image}")
-    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
-
-    pipeline = FacePipeline(args.detector, args.landmarker,
-                            min_detection_confidence=args.min_det_conf,
-                            min_suppression_threshold=args.nms_iou,
-                            num_faces=args.num_faces)
-    results = pipeline.landmarks(image_rgb)
-
-    print(f"{len(results)} face(s) in {args.image}")
-    payload = []
-    for i, res in enumerate(results):
-        print(f"face {i}: score={res.score:.3f} presence={res.presence:.3f} "
-              f"box={tuple(round(v, 1) for v in res.box)} "
-              f"rotation={np.degrees(res.roi['rotation']):.1f} deg")
-        entry = {
-            "score": res.score,
-            "presence": res.presence,
-            "box_px": list(res.box),
-            "roi_px": res.roi,
-            "keypoints_px": res.keypoints.tolist(),
-            "landmarks_px": res.landmarks.tolist(),
-        }
-        if args.show_check:
-            check = self_check(res)
-            entry["keypoint_landmark_check_px"] = check
-            print("  det-keypoint vs mesh-landmark distance (px):", check)
-        payload.append(entry)
-
-    if args.out:
-        annotated = image_bgr
-        for res in results:
-            annotated = draw_result(annotated, res)
-        cv2.imwrite(args.out, annotated)
-        print(f"annotated image -> {args.out}")
-    if args.json:
-        Path(args.json).write_text(json.dumps(payload))
-        print(f"results -> {args.json}")
-
-
-if __name__ == "__main__":
-    main()

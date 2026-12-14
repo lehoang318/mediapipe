@@ -1,8 +1,14 @@
 # face-framework
 
-A reimplementation of the MediaPipe face pipeline (face detection + 478-point
-face landmarks) on ONNX Runtime, with two C++ backends and a four-way
-evaluation against native MediaPipe.
+A DeepStream proof of concept for face detection and 478-point face landmarks
+on NVIDIA GPUs. It is also a base implementation you can use directly, port to
+other NVIDIA platforms, or extend with more models and processing steps. The
+same pipeline is reimplemented on ONNX Runtime and compared against native
+MediaPipe.
+
+**Built-in platform:** Linux x86-64, NVIDIA GeForce RTX 3060, driver
+`590.48.01`, DeepStream 9.0 image. Everything else is a port; see
+[setup.md, Adapting to another NVIDIA platform](setup.md#adapting-to-another-nvidia-platform).
 
 Models and algorithm design belong to the MediaPipe project (Google LLC,
 Apache-2.0):
@@ -21,11 +27,10 @@ URLs and keep their original (Apache-2.0) license.
 - [Setup](#setup)
 - [Quick start](#quick-start)
 - [Project layout](#project-layout)
-- [Single-image CLI](#single-image-cli)
 - [C++ libraries](#c-libraries)
 - [GTK example](#gtk-example)
 - [Configuration](#configuration)
-- [Parity baselines and consumers](#parity-baselines-and-consumers)
+- [Extending the pipeline](#extending-the-pipeline)
 - [Four-way evaluation](#four-way-evaluation-eval)
 - [Python dependencies](#python-dependencies)
 - [License](#license)
@@ -33,89 +38,77 @@ URLs and keep their original (Apache-2.0) license.
 ## Setup
 
 **All builds and execution run in Docker.** The host needs Docker, a
-compatible NVIDIA driver, and NVIDIA Container Toolkit for GPU workloads.
+NVIDIA driver 590.48.01, and NVIDIA Container Toolkit for GPU workloads.
 No host Python packages, CUDA, cuDNN, OpenCV, ONNX Runtime or compiler setup
 is required.
+
+**Supported versions:** NVIDIA GeForce RTX 3060 with driver 590.48.01 and the
+DeepStream 9.0 image. Other GPUs, drivers, DeepStream versions and platforms
+(including Jetson) are not supported by the built-in scripts.
 
 The step-by-step instructions, image selection, camera/display handling and
 troubleshooting are in **[setup.md](setup.md)**.
 
 ## Quick start
 
-Complete [setup.md](setup.md) steps 1–4 first. Then run the demos through
-the container wrapper:
+Complete [setup.md](setup.md) steps 1–4 first. Then run the DeepStream
+pipeline on a video clip:
 
 ```bash
 container/build.sh --gtk                     # image + all C++/GTK artifacts
-container/build.sh --models --test-image    # official models + sample image
-container/build.sh --convert                # tflite -> ONNX, inside Docker
+container/build.sh --models                  # official models (.venv)
+container/build.sh --convert                # tflite -> ONNX (.venv)
 
-container/run.sh --app --camera 0
-container/run.sh --app --video tests/fixtures/clips/pan.mp4
-container/run.sh --app --video /path/to/clip.mp4 --far
-container/run.sh --app --video clip.mp4 --config myconfig.json
+container/run.sh --gtk --backend ds --video clip.mp4
+container/run.sh --app --video clip.mp4
 ```
 
-Use `--app` for the Python display app. Only `--far` and `--config` are
-accepted. GTK and DeepStream commands are in [setup.md](setup.md).
+The GTK window is the DeepStream display
+path. `--app` is the Python/ONNX Runtime display app. Only `--far`
+and `--config` are accepted after `--app`. GTK and DeepStream details are in
+[setup.md](setup.md).
 
 - In the preview window, `q` quits and `space` pauses.
-- `--camera` takes priority over `--video` when both are given.
+- Give exactly one of `--video` or `--camera`. The wrapper rejects both.
 - Without `--far`, the near-range detector (`blaze_face_short_range`) is used.
 
 Videos and `--config` files outside the repository are mounted one file at a
-time, read-only, automatically. Other external files are declared explicitly:
-
-```bash
-container/run.sh --input /data/labels.json --output /data/out.json \
-  --python my_script.py --labels /data/labels.json --out /data/out.json
-```
+time, read-only, automatically.
 
 Only arguments that exactly match a declared path are rewritten. Pass
-`--input`/`--output` before `--python`, `--tools` or `--eval`. `--python` runs
-the app environment, `--tools` the conversion environment, and `--eval` the
-four-way evaluation. See `container/run.sh --help` for all modes.
+`--input`/`--output` before `--python` or `--eval`. `--python` runs the app
+environment and `--eval` the four-way evaluation. See `container/run.sh --help` for all modes.
 
 ## Project layout
 
 | Path | Contents |
 |---|---|
 | `main.py` | Python display app entry point (video / camera / `--far`) |
-| `config.json` | Shared runtime config: models, thresholds, source, runtime |
+| `config/config.ini` | Shared runtime config: models, thresholds, source, runtime |
 | `setup.md` | Docker-only installation, build and execution guide |
 | `faceframework/` | Python library: pipeline, overlay, sources, app, config |
-| `common/` | `face::common`: shared result, timing and config types, plus the JSON parser |
-| `onnxruntime/` | `face::ort`: ONNX Runtime backend library |
-| `deepstream/` | `face::ds`: DeepStream backend library |
-| `tools/` | C++ CLIs, shared rendering, parity tools, Python model scripts |
+| `common/` | `face::common`: shared result, timing and config types, plus the INI parser |
+| `backends/onnxruntime/` | `face::ort`: ONNX Runtime backend library |
+| `backends/deepstream/` | `face::ds`: DeepStream backend library |
+| `tools/` | Host model scripts (download, convert, parity) |
 | `eval/` | Four-way evaluation: runners, alignment, metrics, report |
 | `examples/gtk/` | GTK4 display example (`face_gtk_ort` / `face_gtk_ds`) |
-| `third_party/nlohmann/` | Vendored JSON parser (MIT, pinned v3.11.3) |
-| `container/` | Unified Docker image, build/run wrappers, model tools and checks |
-| `tests/` | Deterministic fixtures, parity baselines, installed consumers |
+| `container/` | Unified Docker image, build/run wrappers |
 | `pretrained/` | Downloaded tflite and converted ONNX models (generated) |
 | `runs/` | Evaluation outputs (generated, gitignored) |
 
-## Single-image CLI
-
-```bash
-container/run.sh --python -m faceframework.face_pipeline \
-    --image pretrained/portrait.jpg \
-    --out build/annotated.jpg --json build/result.json [--show-check]
-```
-
 Model download, conversion and verification scripts are described in
-[setup.md, step 4](setup.md#4-models).
+[setup.md, step 4](setup.md#4-prepare-the-models).
 
 ## C++ libraries
 
 Two independently installable libraries share one result, timing and config
 contract (`common/`, namespace `face`):
 
-| Library | Backend | Sources | CLI | Built in |
-|---|---|---|---|---|
-| `face::ort` (`onnxruntime/`) | ONNX Runtime, CUDA provider with CPU fallback | Video file or camera | `face_ort_cli` | Project Docker image |
-| `face::ds` (`deepstream/`) | DeepStream `nvinfer` (detector primary, landmarker secondary) with custom CUDA preprocessing for the rotated landmark crop | Video file (`live` mode off) or camera (`v4l2src`, `live-source=1`) | `face_ds_cli` | Project Docker image |
+| Library | Backend | Sources | Built in |
+|---|---|---|---|
+| `face::ort` (`backends/onnxruntime/`) | ONNX Runtime, CUDA provider with CPU fallback | Video file or camera | Project Docker image |
+| `face::ds` (`backends/deepstream/`) | DeepStream `nvinfer` (detector primary, landmarker secondary) with custom CUDA preprocessing for the rotated landmark crop | Video file (`live` mode off) or camera (`v4l2src`, `live-source=1`) | Project Docker image |
 
 Both libraries expose the same lifecycle:
 
@@ -132,27 +125,10 @@ Every frame result includes:
 For an interactive display of the C++ side, use the GTK example. The Python
 app (`main.py`) provides an OpenCV preview.
 
-Build and CLI details: [setup.md, step 6](setup.md#6-build-and-run-the-c-backends).
-The host-side wrapper starts a container for either backend.
-
-### CLI options
-
-Both CLIs accept:
-
-| Option | Purpose |
-|---|---|
-| `--config PATH` | Config file |
-| `--video PATH` / `--camera INDEX` | Source |
-| `--detector near\|far` | Detector variant |
-| `--min-score F`, `--nms-iou F` | Thresholds |
-| `--gpu-id N` | CUDA device |
-| `--max-frames N` | Stop after N frames |
-| `--timing`, `--debug-timing` | Stage timings |
-| `--deliver-frames` | Return owned frame pixels |
-| `--json PATH` + `--sample-every N` | Parity-baseline records |
-
-The DeepStream CLI adds `--output-width`, `--output-height`, `--no-rotate` and
-`--preprocess-lib PATH`.
+Build details: [setup.md, step 3](setup.md#3-build-the-container-image).
+The libraries have no standalone command-line program. Headless use goes
+through the four-way evaluation (`container/run.sh --eval`, which
+reports timing and accuracy). Display use goes through the GTK example.
 
 ## GTK example
 
@@ -164,7 +140,7 @@ The DeepStream CLI adds `--output-width`, `--output-height`, `--no-rotate` and
 The backend is chosen at build time. `gtk.backend` in the config must match the
 binary (`"ort"` or `"ds"`); otherwise the app exits with a clear error.
 
-Ready-to-use configs: `config.gtk-ort.json` and `config.gtk-ds.json`. Each sets
+Ready-to-use configs: `config/config.gtk-ort.ini` and `config/config.gtk-ds.ini`. Each sets
 only `gtk.backend`. Everything else comes from the shared defaults, and paths
 resolve against the repo root.
 
@@ -174,14 +150,14 @@ The app always forces:
 - `runtime.timing` on, because the exit report needs stage measurements.
   `--no-timing` turns this off, and the report says so.
 
-Build and display setup: [setup.md, step 8](setup.md#8-gtk-example).
+Build and display setup: [setup.md, step 7](setup.md#7-run-the-gtk-examples).
 
 ### Options
 
 | Option | Purpose |
 |---|---|
 | `--config PATH` | Config file |
-| `--video PATH` / `--camera INDEX` | Source (camera takes priority) |
+| `--video PATH` / `--camera INDEX` | Source (give exactly one through the wrapper) |
 | `--pace` / `--no-pace` | File playback pacing (default from `source.pace`; cameras always run at device rate) |
 | `--min-score F`, `--nms-iou F` | Applied via `configure()` after `init()`; the revision is reported |
 | `--max-frames N` | Stop after N frames |
@@ -227,36 +203,54 @@ includes pacing jitter and upstream backpressure.
 
 ## Configuration
 
-`config.json` is shared by the Python app and both C++ backends.
+`config/config.ini` is shared by the Python app and both C++ backends. It is a plain
+INI file:
 
+```ini
+[source]
+video =
+camera = 0
+providers = CUDAExecutionProvider, CPUExecutionProvider
+```
+
+- `[section]` headers and `key = value` lines. `#` or `;` starts a comment
+  line. There are no inline comments, quoting or continuation lines.
+- An empty value means unset, for nullable keys (`source.video`,
+  `source.camera`, `face.min_detection_confidence`). Elsewhere an empty
+  value is an empty string or an error.
+- Booleans are `true` or `false`. Lists are comma-separated.
+- Keys before the first section, duplicate sections and duplicate keys are
+  errors. Unknown sections and keys are ignored.
 - Relative paths resolve against the config file's directory, not the
   caller's working directory. A copied config can resolve its models under
   a different directory; use an explicit path or adjust the copy.
 - `models.*` resolve against `pretrained_dir`.
-- Legacy keys are migrated automatically. The new key wins and a warning is printed.
 
-| Legacy key | Current key |
-|---|---|
-| `video.fallback_fps` | `source.fallback_fps` |
-| `camera.fps` | `source.camera_fps` |
-| `deepstream.timing_max_age_frames` | `deepstream.inflight_max_age_frames` |
+`faceframework/config.py` and `common/src/config.cpp` (with `common/src/ini.cpp`) implement the same rules.
 
-`faceframework/config.py` and `common/src/config.cpp` implement the same rules.
-`tools/check_config_parity.py` checks that they agree.
+## Extending the pipeline
 
-## Parity baselines and consumers
+Start from the library headers. `face::ds` and `face::ort` share the
+`init()` → `process()` → `deinit()` lifecycle.
 
-- `tests/fixtures/make_clips.py` generates deterministic clips from
-  `pretrained/portrait.jpg`: pan, rotate, scale, no-face, multi-face,
-  first-frame-face and one-frame-face.
-- `tests/baselines/` holds the pre-restructure capture JSONs and the measured
-  DeepStream noise floor.
-- `tools/compare_baseline.py` checks the restructured CLIs against the
-  baselines. Tolerances: exact face counts, 1e-2 px for geometry, 1e-3 for scores.
-- `tests/consumer/` builds small programs against the installed prefix via
-  `find_package(face_ort)` and `find_package(face_ds)`. They exercise the
-  lifecycle, configuration boundaries, timing states, frame delivery,
-  cancellation and plugin discovery.
+- **Swap a model.** Edit `models.*` in a copy of `config/config.ini`. The replacement
+  must keep the same contract, because the decoders assume it:
+  - Detector: square input of 128 (near) or 192 (far) pixels, with BlazeFace
+    SSD anchors (896 or 2304).
+  - Landmarker: 256×256 input and 478×3 landmark output (`kLandmarkSize` in
+    `backends/deepstream/src/face_ds.cpp`).
+  A different architecture needs decoder changes.
+- **Add a DeepStream stage.** The pipeline is assembled as one launch string in
+  `backends/deepstream/src/face_ds.cpp`, next to the `nvinfer` and `nvdspreprocess`
+  elements. Add an element there, with its own config written by a
+  `write_*_config` helper, following the existing pattern.
+- **Read tensor output.** Landmarks are decoded in `lmk_src_probe_cb`, at the
+  landmarker source pad. Read tensor metadata there. Downstream frame delivery
+  drops it.
+- **Change the decode math.** Keep the ORT and DeepStream decoders in sync
+  (`backends/onnxruntime/src/decode.cpp`, `backends/deepstream/src/decode.cpp`), then compare
+  with the four-way evaluation (`eval/`). Python is the reference:
+  `faceframework/face_pipeline.py`.
 
 ## Four-way evaluation (`eval/`)
 
@@ -273,11 +267,21 @@ All four approaches run in the same project container. The orchestrator
 launches their processes directly; no nested Docker is needed. Image setup:
 [setup.md, steps 3–4](setup.md#3-build-the-container-image).
 
+`py_mp` always runs as the reference. `--approaches` selects only the
+candidates to compare against it.
+
 ### Run it
 
 ```bash
-container/run.sh --eval --config eval/configs/eval.json --video clip.mp4 \
-    --approaches py_mp,py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
+container/run.sh --eval --config eval/eval.json --video clip.mp4 \
+    --approaches py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
+```
+
+Only `cpp_ort` (ORT build only):
+
+```bash
+container/run.sh --eval --config eval/eval.json --video clip.mp4 \
+    --approaches cpp_ort --warmup 30 [--verify-frames]
 ```
 
 ### Outputs
@@ -365,34 +369,20 @@ flowchart LR
   output size to the source. A run whose processed size differs is labeled
   `scaled` and excluded from geometry metrics. Its timing is still reported.
 
-### Configuration and tests
+### Configuration
 
-- `eval/configs/eval.json` holds the container launch configuration, the
-  four runner environments, alignment tolerances, matching thresholds and
+- `eval/eval.json` holds the four runner environments, alignment tolerances, matching thresholds and
   verification thresholds.
-- `eval/selftest.py` covers alignment, metrics and collector logic with
-  synthetic frames:
-
-  ```bash
-  container/test.sh --quick
-  ```
-
-  This also runs the config-parity check and builds the installed-library
-  consumers inside Docker.
 
 ## Python dependencies
 
-- `requirements.txt`: the minimum packages to **run** the framework:
-  `onnxruntime-gpu`, `numpy` and full `opencv-python`. The full OpenCV build
-  provides the Qt-based `cv2.imshow` preview.
-- `requirements-dev.txt`: the bootstrap/verification stack
-  (`tensorflow-cpu`, `tf2onnx`, `onnx`). It includes `requirements.txt`.
-  Heavy imports are lazy, so a normal run never loads TensorFlow.
+- `requirements.txt`: the single host requirements file, for `.venv`. It covers
+  model download, ONNX conversion, parity checks and running the framework. The full `opencv-python` build provides the Qt-based
+  `cv2.imshow` preview. Heavy imports are lazy, so a normal run never loads
+  TensorFlow.
 - `container/requirements-app.txt`: the pinned application/MediaPipe image
   environment. Keep the ORT/OpenCV/NumPy versions in sync with
   `requirements.txt`.
-- `container/requirements-convert.txt`: the separate model-conversion
-  environment. TensorFlow is not installed into the app environment.
 
 These files describe what the **image** installs. The host does not need
 them installed. The wrapper's `--python`, `--app` and `--eval` commands use

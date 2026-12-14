@@ -9,7 +9,6 @@ endif()
 
 # Backends build and install independently; neither references the other SDK.
 option(FACE_BUILD_ORT "Build the ONNX Runtime backend (face::ort)" ON)
-option(FACE_BUILD_TOOLS "Build the CLI tools" ON)
 option(FACE_BUILD_EVAL "Build the evaluation runners (iteration 2)" OFF)
 set(FACE_BUILD_GTK "AUTO" CACHE STRING
     "Build the GTK example (iteration 3): ON (require), OFF (skip), AUTO (detect)")
@@ -26,14 +25,9 @@ if(FACE_BUILD_GTK STREQUAL "AUTO" OR FACE_BUILD_GTK STREQUAL "ON")
 endif()
 if(FACE_BUILD_GTK STREQUAL "AUTO")
   pkg_check_modules(GTK4 gtk4)
-  if(GTK4_FOUND AND FACE_BUILD_TOOLS)
+  if(GTK4_FOUND)
     set(FACE_BUILD_GTK ON)
     message(STATUS "GTK4        : ${GTK4_VERSION} (example enabled)")
-  elseif(GTK4_FOUND)
-    set(FACE_BUILD_GTK OFF)
-    message(STATUS
-      "GTK4 found but FACE_BUILD_TOOLS=OFF; the GTK example needs the shared "
-      "renderer (face_render), so it is skipped")
   else()
     set(FACE_BUILD_GTK OFF)
     message(STATUS
@@ -111,18 +105,15 @@ endif()
 
 add_subdirectory(common)
 if(FACE_BUILD_ORT)
-  add_subdirectory(onnxruntime)
+  add_subdirectory(backends/onnxruntime)
 endif()
 if(FACE_BUILD_DS_RESOLVED)
-  add_subdirectory(deepstream)
+  add_subdirectory(backends/deepstream)
 endif()
 # eval/ configures unconditionally: face::eval_fifo (header-only) is shared
-# with the CLI tools. The evaluation runners themselves are built with
+# with the GTK example. The evaluation runners themselves are built with
 # -DFACE_BUILD_EVAL=ON.
 add_subdirectory(eval)
-if(FACE_BUILD_TOOLS)
-  add_subdirectory(tools)
-endif()
 if(FACE_BUILD_GTK AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/gtk/CMakeLists.txt")
   add_subdirectory(examples/gtk)

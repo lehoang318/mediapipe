@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Build ALL project artifacts inside Docker (Python tools included).
+# Build the C++ backends inside Docker; --models and --convert run on the host
+# in .venv (requirements.txt).
 #
 #   container/build.sh [--backend ort|ds|all] [--gtk] [--clean] [--force]
-#   container/build.sh --models [--test-image]
+#   (--clean removes only the selected backends' build trees first)
+#   container/build.sh --models
 #   container/build.sh --convert
 #   container/build.sh --help
 #
-# Host prerequisites: Docker, a compatible NVIDIA driver and NVIDIA Container
-# Toolkit for GPU runs. No host Python/CUDA/OpenCV/ORT installation.
-# A new image or dependency-file change triggers a rebuild; --force opts in.
+# Host prerequisites: Docker, NVIDIA driver 590.48.01 and NVIDIA Container
+# Toolkit (see setup.md) for the C++ builds. --models/--convert need only
+# .venv (python3 -m venv .venv && .venv/bin/pip install -r requirements.txt).
+# An existing project image is reused without contacting the registry. After
+# changing container/Dockerfile.all or the requirements files, pass --force.
 # Build and run use the SAME project image, with separate install prefixes.
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
@@ -18,7 +22,6 @@ GTK=0
 CLEAN=0
 FORCE=0
 MODE=build
-TEST_IMAGE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --backend) [[ $# -ge 2 ]] || die '--backend requires ort, ds or all'; BACKEND=$2; shift 2 ;;
@@ -27,26 +30,26 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --models) MODE=models; shift ;;
     --convert) MODE=convert; shift ;;
-    --test-image) MODE=models; TEST_IMAGE=1; shift ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
     *) die 'unknown build option (pass application arguments through run.sh)' ;;
   esac
 done
 case "$BACKEND" in ort|ds|all) ;; *) die '--backend must be ort, ds or all' ;; esac
 
-check_docker
-build_image
-
-if [[ "$MODE" == models ]]; then
-  args=(/opt/face-convert/bin/python -m tools.download_models)
-  if [[ "$TEST_IMAGE" == 1 ]]; then args+=(--test-image); fi
-  exec_image "$ALL_IMAGE" "${args[@]}"
-fi
-if [[ "$MODE" == convert ]]; then
-  run_image "$ALL_IMAGE" /opt/face-convert/bin/python -m tools.convert_to_onnx
-  printf 'Models converted to ONNX. Verify parity with: container/run.sh --tools -m tools.verify_parity\n'
+if [[ "$MODE" == models || "$MODE" == convert ]]; then
+  VENV_PY="$REPO_ROOT/.venv/bin/python"
+  [[ -x "$VENV_PY" ]] || die 'no host virtualenv at .venv. Create it: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt'
+  cd "$REPO_ROOT"
+  if [[ "$MODE" == models ]]; then
+    exec "$VENV_PY" -m tools.download_models
+  fi
+  "$VENV_PY" -m tools.convert_to_onnx
+  printf 'Models converted to ONNX. Verify parity with: .venv/bin/python -m tools.verify_parity\n'
   exit 0
 fi
+
+check_docker
+build_image
 
 # Each backend builds in its own tree and installs to its own prefix. The
 # combined build/install keeps the consumer contract. Runs as the caller UID,
@@ -63,11 +66,10 @@ build_tree() {  # $1: build tree, $2: ort|ds, $3: FACE_BUILD_GTK value, $4: inst
   cmake --build "$tree" -j
   cmake --install "$tree" --prefix "$prefix"
 }
-if [[ "$clean" == 1 ]]; then
-  rm -rf build build-*
-fi
 for be in ort ds; do
   if [[ "$backend" == all || "$backend" == "$be" ]]; then
+    if [[ "$clean" == 1 ]]; then rm -rf "build-$be"; fi
+    rm -rf "build/install-$be"
     build_tree "build-$be" "$be" OFF "build/install-$be"
   fi
 done
@@ -82,6 +84,7 @@ if [[ "$gtk" == 1 ]]; then
   rm -rf build/install-gtk
   for be in ort ds; do
     if [[ "$backend" == all || "$backend" == "$be" ]]; then
+      if [[ "$clean" == 1 ]]; then rm -rf "build-gtk-$be"; fi
       build_tree "build-gtk-$be" "$be" ON "build/install-gtk"
     fi
   done
@@ -90,11 +93,4 @@ SH
 )
 run_image "$ALL_IMAGE" bash -euo pipefail -c "$BUILD_SCRIPT" face-build "$CLEAN" "$BACKEND" "$GTK"
 
-# Validate the installed Python and C++ ORT paths against the host GPU. This
-# needs prepared models; without them the check is skipped, and container/test.sh
-# runs it later.
-if [[ -f "$REPO_ROOT/pretrained/blaze_face_short_range.onnx" && -f "$REPO_ROOT/pretrained/face_landmarks_detector.onnx" ]]; then
-  check_gpu 1
-  exec_image "$ALL_IMAGE" /opt/face-app/bin/python container/smoke_test.py --repo "$REPO_ROOT"
-fi
-printf 'Build finished. GPU smoke test skipped: models are not prepared yet (run --models, --convert, then container/test.sh).\n'
+printf 'Build finished. Next: container/build.sh --models, then --convert.\n'

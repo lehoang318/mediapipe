@@ -25,8 +25,8 @@
 //
 // Fields are tri-state per record (face::TimeState). A field with no measured
 // record reports its availability state (unavailable / not_applicable), never
-// a fabricated zero. This header is tool-side: nothing in common/, onnxruntime/
-// or deepstream/ links it.
+// a fabricated zero. This header is tool-side: nothing in common/, backends/onnxruntime/
+// or backends/deepstream/ links it.
 
 #include <face/face.hpp>
 

@@ -10,8 +10,10 @@ Both models contain only standard TFLite ops, so tf2onnx handles them
 directly. The raw graph is converted as-is; SSD anchor decoding, NMS and
 landmark projection are implemented in Python by faceframework/face_pipeline.py.
 
+Existing ONNX files are kept (they may be tracked); pass --force to rebuild them.
+
 Usage:
-    python -m tools.convert_to_onnx [--models-dir pretrained] [--opset 16]
+    python -m tools.convert_to_onnx [--models-dir pretrained] [--opset 16] [--force]
 """
 
 import argparse
@@ -69,6 +71,8 @@ def main() -> None:
     parser.add_argument("--models-dir", type=Path, default=MODELS_DIR,
                         help="directory with the tflite models (default: pretrained/)")
     parser.add_argument("--opset", type=int, default=16)
+    parser.add_argument("--force", action="store_true",
+                        help="reconvert even when the ONNX file already exists")
     args = parser.parse_args()
 
     for tflite_name, onnx_name in PAIRS:
@@ -77,6 +81,9 @@ def main() -> None:
         if not tflite_path.exists():
             raise SystemExit(f"error: {tflite_path} not found "
                              f"(run `python -m tools.download_models` first)")
+        if onnx_path.exists() and not args.force:
+            print(f"[skip] {onnx_name} exists (use --force to reconvert)")
+            continue
         convert_one(tflite_path, onnx_path, args.opset)
 
 

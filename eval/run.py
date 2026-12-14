@@ -1,8 +1,9 @@
-"""Evaluation orchestrator: runs the four approaches, aligns them against
-the MediaPipe reference and writes the summary report.
+"""Evaluation orchestrator: runs MediaPipe (py_mp, always) and the selected
+candidates, aligns them against the MediaPipe reference and writes the summary
+report.
 
-    python -m eval.run --config eval/configs/eval.json --video clip.mp4 \
-        --approaches mp,py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
+    python -m eval.run --config eval/eval.json --video clip.mp4 \
+        --approaches py_ort,cpp_ort,cpp_ds --warmup 30 [--verify-frames]
 
 Each approach runs in its own process and environment (interpreter paths and
 the DeepStream command template come from eval.json). Outputs land in
@@ -159,6 +160,9 @@ def run_logged(cmd: List[str], log_path: Path,
         except subprocess.TimeoutExpired:
             log.write(f"\n(error: timed out after {timeout}s)\n")
             rc = 124
+        except OSError as exc:
+            log.write(f"\n(error: could not start: {exc})\n")
+            rc = 127
     lines = log_path.read_text(errors="replace").splitlines()
     return rc, lines
 
@@ -246,10 +250,12 @@ def merge_verify_manifests(run_dir: Path, approach: str) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--config", default=str(REPO_ROOT / "eval/configs/eval.json"),
+    parser.add_argument("--config", default=str(REPO_ROOT / "eval" / "eval.json"),
                         help="evaluation config (eval.json)")
     parser.add_argument("--video", required=True)
-    parser.add_argument("--approaches", default="mp,py_ort,cpp_ort,cpp_ds")
+    parser.add_argument("--approaches", default="py_ort,cpp_ort,cpp_ds",
+                        help="candidates to compare against the MediaPipe "
+                             "reference, which always runs (py_ort, cpp_ort, cpp_ds)")
     parser.add_argument("--warmup", type=int, default=0)
     parser.add_argument("--max-frames", type=int, default=0)
     parser.add_argument("--verify-frames", action="store_true")
@@ -270,22 +276,26 @@ def main(argv=None) -> int:
         print(f"error: video not found: {video}", file=sys.stderr)
         return 2
     shared_config = Path(eval_cfg.get("shared_config",
-                                      str(REPO_ROOT / "config.json")))
+                                      str(REPO_ROOT / "config" / "config/config.ini")))
     runs_dir = Path(args.runs_dir or eval_cfg.get("runs_dir", "runs"))
     if not runs_dir.is_absolute():
         runs_dir = REPO_ROOT / runs_dir
+    requested = [a.strip() for a in args.approaches.split(",") if a.strip()]
+    if any(a in ("py_mp", "mp") for a in requested):
+        print("error: py_mp (MediaPipe) is always the reference and is not "
+              "selectable; remove it from --approaches", file=sys.stderr)
+        return 2
+    known = {"py_ort", "cpp_ort", "cpp_ds"}
+    unknown = [a for a in requested if a not in known]
+    if unknown:
+        print(f"error: unknown approaches {unknown}; known: "
+              f"{sorted(known)}", file=sys.stderr)
+        return 2
+    approaches = ["py_mp"] + requested
+
     run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_dir = runs_dir / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-
-    approaches = ["py_mp" if a.strip() == "mp" else a.strip()
-                  for a in args.approaches.split(",") if a.strip()]
-    known = {"py_mp", "py_ort", "cpp_ort", "cpp_ds"}
-    unknown = [a for a in approaches if a not in known]
-    if unknown:
-        print(f"error: unknown approaches {unknown}; known: "
-              f"{sorted(known)} (alias: mp -> py_mp)", file=sys.stderr)
-        return 2
 
     probe = probe_video(video)
     timeout = eval_cfg.get("run_timeout_s")

@@ -9,13 +9,12 @@ Downloads (official MediaPipe model bucket, storage.googleapis.com):
                                      is extracted.
 
 Usage:
-    python -m tools.download_models [--test-image]
+    python -m tools.download_models
 
 Outputs (in pretrained/):
     pretrained/blaze_face_short_range.tflite
     pretrained/blaze_face_full_range.tflite
     pretrained/face_landmarks_detector.tflite
-    pretrained/portrait.jpg   (only with --test-image)
 """
 
 import argparse
@@ -39,7 +38,6 @@ TASK_URL = (
     f"{BASE}/mediapipe-models/face_landmarker/face_landmarker/"
     "float16/1/face_landmarker.task"
 )
-TEST_IMAGE_URL = f"{BASE}/mediapipe-assets/portrait.jpg"
 
 MODELS_DIR = Path(__file__).resolve().parent.parent / "pretrained"
 LANDMARKS_MEMBER = "face_landmarks_detector.tflite"
@@ -72,25 +70,21 @@ def extract_landmark_model(task_path: Path, dest: Path) -> Path:
     return dest
 
 
-def download_all(models_dir: Path, test_image: bool = False) -> None:
+def download_all(models_dir: Path) -> None:
     """Download the model files into `models_dir` (skipping files already there)."""
     models_dir.mkdir(parents=True, exist_ok=True)
     fetch(DETECTOR_URL, models_dir / "blaze_face_short_range.tflite")
     fetch(FULL_RANGE_DETECTOR_URL, models_dir / "blaze_face_full_range.tflite")
     task = fetch(TASK_URL, models_dir / "face_landmarker.task")
     extract_landmark_model(task, models_dir / LANDMARKS_MEMBER)
-    if test_image:
-        fetch(TEST_IMAGE_URL, models_dir / "portrait.jpg")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--models-dir", type=Path, default=MODELS_DIR,
                         help="target directory (default: pretrained/)")
-    parser.add_argument("--test-image", action="store_true",
-                        help="also download a sample face image (portrait.jpg)")
     args = parser.parse_args()
-    download_all(args.models_dir, args.test_image)
+    download_all(args.models_dir)
 
 
 if __name__ == "__main__":

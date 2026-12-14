@@ -6,16 +6,14 @@
 
 namespace face {
 
-// Shared JSON configuration (repo-root config.json schema). Relative paths
-// inside a config file resolve against the config file's directory;
-// models.* resolve against pretrained_dir. The default config.json at the
-// repo root keeps the historical behavior.
+// Shared INI configuration (config/config.ini). Relative paths inside a
+// config file resolve against the config file's directory; models.* resolve
+// against models.pretrained_dir. The default config/config.ini keeps the
+// historical behavior.
 //
-// Legacy keys are migrated explicitly (video.fallback_fps ->
-// source.fallback_fps, camera.fps -> source.camera_fps,
-// deepstream.timing_max_age_frames -> deepstream.inflight_max_age_frames).
-// New and legacy keys may coexist; the new key wins and a warning is
-// recorded. Identical values are accepted silently.
+// Format (parsed by face::ParseIni in ini.hpp): "[section]" headers and
+// "key = value" lines. Empty value = unset (nullable fields only). Booleans
+// are true/false, lists are comma-separated, numbers are decimal.
 
 struct ModelsConfig {
   std::string detector_near = "blaze_face_short_range.onnx";
@@ -40,7 +38,7 @@ struct FaceConfig {
 };
 
 struct SourceConfig {
-  std::string video;  // empty = unset (JSON null)
+  std::string video;  // empty = unset
   bool has_camera = false;
   int camera = -1;
   double fallback_fps = 30.0;
@@ -88,9 +86,6 @@ struct Config {
   std::filesystem::path detector_far;
   std::filesystem::path landmarker;
   std::filesystem::path face_landmarker_task;
-
-  // Legacy-migration warnings, printed by the tools.
-  std::vector<std::string> warnings;
 };
 
 struct LoadResult {
@@ -100,8 +95,8 @@ struct LoadResult {
 };
 
 // `path` is an explicit --config value, resolved against the CWD. An empty
-// path triggers the default lookup: $FACE_REPO_ROOT/config.json, then
-// ./config.json, then built-in defaults. There is no compiled-in repository
+// path triggers the default lookup: $FACE_REPO_ROOT/config/config.ini, then
+// ./config/config.ini, then built-in defaults. There is no compiled-in repository
 // root, so installed binaries work from any prefix.
 LoadResult LoadConfig(const std::string& path);
 

@@ -1,7 +1,7 @@
 # face::eval_fifo — header-only bounded FIFO collector + frame fingerprints,
 # shared by the eval runners and (iteration 3) the GTK example. Tool-side
-# only: nothing in common/, onnxruntime/ or deepstream/ links it, and the CLI
-# tools use it for their bounded timing summaries.
+# only: nothing in common/, backends/onnxruntime/ or backends/deepstream/ links it; the GTK
+# example and the eval runners do.
 #
 # The interface target configures unconditionally; the runners themselves are
 # built with -DFACE_BUILD_EVAL=ON (see the root CMakeLists).
@@ -24,15 +24,11 @@ if(NOT FACE_BUILD_EVAL)
   return()
 endif()
 
-# The runners reuse the tool-side baseline_meta.h helpers (sha256 + JSON
-# escaping); that header is tool-side and carries no build dependencies.
-set(FACE_EVAL_TOOL_INCLUDE "${PROJECT_SOURCE_DIR}/tools")
-
 if(FACE_BUILD_ORT)
   add_executable(eval_runner_ort runners/ort_main.cpp)
   target_link_libraries(eval_runner_ort PRIVATE face::ort face::eval_fifo)
   target_include_directories(eval_runner_ort PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/runners" "${FACE_EVAL_TOOL_INCLUDE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runners"
     "${ORT_INCLUDE_DIR}" ${OpenCV_INCLUDE_DIRS})
   set(FACE_EVAL_ORT_RPATH
       "${ORT_ROOT}/lib" "${ORT_ROOT}/lib64" "${OpenCV_DIR}/../..")
@@ -45,12 +41,12 @@ if(FACE_BUILD_ORT)
 endif()
 
 if(FACE_BUILD_DS_RESOLVED)
-  # DS_INCLUDE_DIR is cached by the deepstream/ subdirectory (configured
+  # DS_INCLUDE_DIR is cached by the backends/deepstream/ subdirectory (configured
   # before eval/); nvds_version.h ships the SDK version macros.
   add_executable(eval_runner_ds runners/ds_main.cpp)
   target_link_libraries(eval_runner_ds PRIVATE face::ds face::eval_fifo)
   target_include_directories(eval_runner_ds PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/runners" "${FACE_EVAL_TOOL_INCLUDE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runners"
     "${DS_INCLUDE_DIR}")
   set(FACE_EVAL_DS_RPATH
       "${DS_ROOT}/lib" "${DS_ROOT}/lib/gst-plugins" "/usr/local/cuda/lib64")
