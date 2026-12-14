@@ -41,28 +41,32 @@ size_t elem_count(const Ort::Value& v) {
 FacePipeline::FacePipeline(const std::string& detector_onnx,
                            const std::string& landmarker_onnx,
                            const std::vector<std::string>& providers,
-                           float min_score, float nms_iou)
+                           int gpu_id, float min_score, float nms_iou)
     : env_(ORT_LOGGING_LEVEL_WARNING, "face_ort"),
       min_score_(min_score),
       nms_iou_(nms_iou) {
   Ort::SessionOptions so;
   so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
-  // The configured provider list is tried in order. CPU is the fallback that
-  // ONNX Runtime always keeps; a CUDA provider that cannot be attached (no
-  // GPU/driver) is recorded and the session runs on CPU, matching the
-  // pre-restructure behavior of --cpu / automatic fallback.
+  // Providers are tried in the configured order. CPU is the implicit fallback
+  // that ONNX Runtime always keeps; listing it before CUDA therefore means
+  // "run on CPU", not "attach CUDA anyway". A CUDA provider that cannot be
+  // attached (no GPU/driver) is recorded and the session runs on CPU,
+  // matching the pre-restructure behavior of --cpu / automatic fallback.
   bool cuda_requested = false;
   for (const std::string& provider : providers) {
     if (provider == "CUDAExecutionProvider") {
       cuda_requested = true;
+      break;
     }
+    if (provider == "CPUExecutionProvider") break;  // CPU listed first wins
   }
   if (cuda_requested) {
     try {
-      OrtCUDAProviderOptions opts{};  // device 0, arena defaults
+      OrtCUDAProviderOptions opts{};
+      opts.device_id = gpu_id;  // runtime.gpu_id / --gpu-id
       so.AppendExecutionProvider_CUDA(opts);
-      provider_desc_ = "CUDA";
+      provider_desc_ = "CUDA (device " + std::to_string(gpu_id) + ")";
     } catch (const Ort::Exception& e) {
       provider_desc_ =
           std::string("CPU (CUDA unavailable: ") + e.what() + ")";

@@ -38,8 +38,8 @@ class FacePipeline {
  public:
   FacePipeline(const std::string& detector_onnx,
                const std::string& landmarker_onnx,
-               const std::vector<std::string>& providers, float min_score,
-               float nms_iou);
+               const std::vector<std::string>& providers, int gpu_id,
+               float min_score, float nms_iou);
 
   // Runtime-safe threshold update (configure()); owner thread between frames.
   void SetThresholds(float min_score, float nms_iou) {

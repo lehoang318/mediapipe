@@ -1,0 +1,11 @@
+# Container runtime dependencies, pinned for the project image (Python 3.12).
+# The C++ SDK is separately downloaded and checksum-verified from GitHub.
+# Keep these versions in sync with the root requirements.txt.
+onnxruntime-gpu==1.32.0
+numpy==2.5.5
+opencv-python==5.0.0.93
+mediapipe==1.4.0
+# The image installs this wheel with --no-deps, then force-reinstalls the
+# full OpenCV wheel above so MediaPipe cannot replace the preview GUI build.
+# Keep both OpenCV packages on the same version.
+opencv-contrib-python==5.0.0.93

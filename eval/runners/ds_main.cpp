@@ -120,9 +120,12 @@ int main(int argc, char** argv) {
     std::cerr << "[config] " << warning << "\n";
   }
   config.source.video = opt.video;
-  config.source.has_camera = false;  // camera sources are a later iteration
+  config.source.has_camera = false;
   if (!opt.detector.empty()) config.detector.variant = opt.detector;
   if (opt.gpu_id >= 0) config.runtime.gpu_id = opt.gpu_id;
+  // Main runs are the no-delivery benchmark; only the verification re-run
+  // needs owned pixels. This overrides a shared config that enables delivery.
+  config.runtime.deliver_frames = opt.verify_frames;
   // Evaluation geometry: the orchestrator passes the source size so landmark
   // boxes are like-for-like with the reference (a differing size would be
   // labeled "scaled" and excluded from geometry metrics).

@@ -45,7 +45,7 @@ struct SourceConfig {
   int camera = -1;
   double fallback_fps = 30.0;
   double camera_fps = 30.0;
-  bool pace = false;
+  bool pace = true;  // file playback pacing in the GTK example
 };
 
 struct RuntimeSection {

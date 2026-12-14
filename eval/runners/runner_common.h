@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -116,7 +117,7 @@ inline bool ParseRunOptions(int argc, char** argv, RunOptions* opt,
                 << "  [--warmup N] [--max-frames N] [--verify-frames]\n"
                 << "  [--slow-consumer-ms N] [--gpu-id N] [--detector near|far]\n"
                 << "  plus runner-specific options\n";
-      return false;
+      std::exit(0);
     } else if (extra) {
       ExtraOptionContext ctx;
       ctx.i = i;
@@ -340,6 +341,21 @@ struct PendingVerifyFrame {
   Fingerprint hash;
 };
 
+// Exact fingerprint equality for the delivered-buffer contract. Comparing
+// only the dHash (or one histogram bin) misses uniform-frame changes: a
+// gradient-free image keeps the same bits while every pixel differs. The
+// hash is deterministic over the same bytes, so exact comparison is correct.
+inline bool same_fingerprint(const Fingerprint& a, const Fingerprint& b) {
+  if (a.dhash != b.dhash) return false;
+  for (int i = 0; i < 3; ++i) {
+    if (a.mean_rgb[i] != b.mean_rgb[i]) return false;
+  }
+  for (int i = 0; i < 24; ++i) {
+    if (a.hist[i] != b.hist[i]) return false;
+  }
+  return true;
+}
+
 // A resolved verify frame: identity + fingerprint + the stability verdict.
 // The Frame itself is released as soon as it is resolved.
 struct ResolvedVerifyFrame {
@@ -370,6 +386,9 @@ int RunEvalMain(const RunOptions& opt, Backend& backend,
     config.runtime.deliver_frames = true;
   } else {
     config.runtime.timing = true;
+    // The main run is the no-delivery benchmark; the runners already set
+    // this from --verify-frames, but keep the skeleton authoritative.
+    config.runtime.deliver_frames = false;
   }
 
   std::error_code ec;
@@ -484,8 +503,7 @@ int RunEvalMain(const RunOptions& opt, Backend& backend,
         done.width = pending.width;
         done.height = pending.height;
         done.hash = pending.hash;
-        done.stable = again.dhash == pending.hash.dhash &&
-                      again.hist[0] == pending.hash.hist[0];
+        done.stable = detail::same_fingerprint(again, pending.hash);
         done.stable_known = true;
         resolved.push_back(std::move(done));
       }

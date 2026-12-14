@@ -59,7 +59,7 @@ DEFAULTS = {
         "camera": None,
         "fallback_fps": 30.0,
         "camera_fps": 30.0,
-        "pace": False,
+        "pace": True,
     },
     "runtime": {
         "gpu_id": 0,
@@ -121,7 +121,7 @@ class SourceConfig:
     camera: int | None = None
     fallback_fps: float = 30.0
     camera_fps: float = 30.0
-    pace: bool = False
+    pace: bool = True
 
 
 @dataclass

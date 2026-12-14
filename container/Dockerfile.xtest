@@ -1,0 +1,14 @@
+# Test helper image for the GTK example verification: xdotool (key/window
+# injection) + x11-apps (window screenshots) against the host X display.
+# Built on demand; not part of the shipped runtime images.
+#
+#   docker build -t faceframework-xtest:latest \
+#       -f container/Dockerfile.xtest container/
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      xdotool \
+      x11-utils \
+      x11-apps \
+      imagemagick \
+    && rm -rf /var/lib/apt/lists/*

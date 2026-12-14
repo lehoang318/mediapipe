@@ -81,6 +81,11 @@ def build_summary(run_info: dict, approaches: Dict[str, dict],
                 "a gross frame-content mismatch — the runs decode different "
                 "content, so this run is not used for accuracy (timing still "
                 "reported)")
+        if labels.get("verify_failed"):
+            caveats.append(
+                f"{name}: frame verification failed — accuracy metrics were "
+                "excluded rather than falling back to PTS-only pairing "
+                "(timing still reported)")
         verify = entry.get("verify") or {}
         if verify.get("buffer_stable_false"):
             caveats.append(
@@ -294,12 +299,21 @@ def render_markdown(summary: dict) -> str:
                 f"{conf.get('candidate_only', 0)} | {conf.get('neither', 0)} | "
                 f"{metrics.get('different_face', 0)} | {px_str} | {nm_str} | "
                 f"{box_str} |")
-        out.append("")
+        common = next((e.get("metrics", {}).get("coverage_intersection")
+                       for e in approaches.values()
+                       if e.get("metrics")
+                       and e["metrics"].get("coverage_intersection") is not None),
+                      None)
+        if common is not None:
+            out.append(f"Geometry metrics use the common coverage "
+                       f"intersection: {common} reference frame(s).")
+            out.append("")
         for name, entry in approaches.items():
             metrics = entry.get("metrics")
             if metrics is None and name != reference and entry.get("alignment"):
                 labels = entry["alignment"].get("labels", {})
-                reasons = [k for k in ("scaled", "content_mismatch")
+                reasons = [k for k in ("scaled", "content_mismatch",
+                                       "verify_failed")
                            if labels.get(k)]
                 out.append(f"- **{name}**: geometry metrics excluded "
                            f"({', '.join(reasons) or 'no metrics'}); timing "

@@ -5,22 +5,18 @@
 
   "environments": {
     "py_mp": {
-      "python": ".venv-eval/bin/python",
+      "python": "/opt/face-app/bin/python",
       "module": "eval.runners.mediapipe"
     },
     "py_ort": {
-      "python": ".venv/bin/python",
+      "python": "/opt/face-app/bin/python",
       "module": "eval.runners.ort"
     },
     "cpp_ort": {
       "binary": "build/install/bin/eval_runner_ort"
     },
     "cpp_ds": {
-      "command": [
-        "container/run.sh",
-        "--backend", "ds",
-        "--cli", "build/install/bin/eval_runner_ds"
-      ]
+      "binary": "build/install/bin/eval_runner_ds"
     }
   },
 

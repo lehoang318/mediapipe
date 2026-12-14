@@ -22,10 +22,17 @@ struct FrameStateStats {
   std::uint64_t cap_trims = 0;  // entry-cap trims at the mux probe
 };
 
-// Video-backed DeepStream face pipeline: nvinfer detector (primary) +
-// nvdspreprocess/custom CUDA rotation + nvinfer landmarker (secondary) +
-// appsink. init()/process()/deinit() run on one owner thread;
-// configure()/request_stop() may be called from any thread.
+// Video/camera biggest-face + 478-point landmark pipeline on DeepStream:
+// nvinfer detector (primary) + nvdspreprocess/custom CUDA rotation +
+// nvinfer landmarker (secondary) + appsink. init()/process()/deinit() run on
+// one owner thread; configure()/request_stop() may be called from any thread.
+//
+// Sources: a camera setting takes priority over a video setting. File sources
+// use nvurisrcbin (live-source=0); camera sources use an explicit V4L2 branch
+// (v4l2src do-timestamp + nvstreammux live-source=1, one-frame batched push
+// timeout). init() fails with last_error() for a missing camera device or
+// caps the device cannot provide. Live wall-clock stages include device
+// jitter; DeepStream total still starts at mux output.
 //
 // Cancellation is best effort: request_stop() returns immediately and
 // process() returns kCancelled once the current blocking operation
@@ -38,10 +45,6 @@ struct FrameStateStats {
 // snapshot point. A delivered frame whose state record is missing or was
 // never seen by the detector returns kError ("frame state evicted" /
 // "frame state incomplete") instead of a fabricated no-face result.
-//
-// This build supports video-file sources only; camera sources are a later
-// iteration. init() fails with a clear message when source.camera is set
-// without source.video.
 class FaceDs {
  public:
   FaceDs();

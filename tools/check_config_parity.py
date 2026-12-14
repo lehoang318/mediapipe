@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DUMP_SRC = REPO / "tests" / "consumer" / "dump_config.cpp"
-DUMP_BIN = REPO / "build" / "dump_config"
+DUMP_BIN = REPO / "build" / "container-tests" / "dump_config"
 
 PY_DUMP = r"""
 import json, sys
@@ -74,12 +74,20 @@ FLOAT_FIELDS = {
 
 def build_dump_binary() -> None:
     DUMP_BIN.parent.mkdir(parents=True, exist_ok=True)
+    # The project build directory contains the common static library. Use the
+    # container compiler in the Docker workflow; no host compiler is required.
+    common = next((tree / "common" / "libface_common.a"
+                   for tree in (REPO / "build-ort", REPO / "build-ds")
+                   if (tree / "common" / "libface_common.a").exists()), None)
+    if common is None:
+        raise SystemExit("config parity helper needs a built face_common: "
+                         "run container/build.sh first")
     cmd = [
         "g++", "-std=c++17", "-O1",
         f"-I{REPO / 'common' / 'include'}",
         f"-I{REPO / 'third_party'}",
         str(DUMP_SRC),
-        str(REPO / "build" / "common" / "libface_common.a"),
+        str(common),
         "-o", str(DUMP_BIN),
     ]
     subprocess.run(cmd, check=True, capture_output=True)
@@ -127,7 +135,7 @@ def compare(label: str, py: dict, cpp: dict) -> bool:
 
 def main() -> None:
     build_dump_binary()
-    tmp = Path(tempfile.mkdtemp(prefix="cfgparity-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="cfgparity-"))
     ok = True
     try:
         # 1. The repository's new-format config.json, explicit path.

@@ -12,6 +12,8 @@
 #include <gstnvdsmeta.h>
 #include <nvdsmeta.h>
 #include <nvdspreprocess_meta.h>
+#include <nvds_version.h>
+#include <NvInferVersion.h>
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -1647,12 +1649,18 @@ struct FaceDs::Impl {
       return false;
     }
 
-    // This build supports video-file sources only.
-    if (cfg.source.video.empty()) {
-      last_error = cfg.source.has_camera
-                       ? "the DeepStream backend requires source.video; "
-                         "camera sources are not supported in this build"
-                       : "source.video is empty";
+    // A source is required; a camera setting takes priority over a video
+    // setting (matching the ONNX Runtime backend and the legacy CLIs).
+    if (cfg.source.video.empty() && !cfg.source.has_camera) {
+      last_error = "source.video or source.camera must be set";
+      return false;
+    }
+
+    // The library API validates the supplied config itself; a direct caller
+    // must not silently run with an invalid threshold or detector variant.
+    std::string validation_error;
+    if (!face::ValidateConfig(cfg, &validation_error)) {
+      last_error = validation_error;
       return false;
     }
 
@@ -1694,6 +1702,17 @@ struct FaceDs::Impl {
                            &last_error)) {
       return false;
     }
+    // TensorRT engines are tied to the TensorRT and DeepStream builds that
+    // serialized them, so a cache from another image must not be reused.
+    const std::string runtime_stamp =
+        "|ds" + std::to_string(NVDS_VERSION_MAJOR) + "." +
+        std::to_string(NVDS_VERSION_MINOR) + "." +
+        std::to_string(NVDS_VERSION_MICRO) + "|trt" +
+        std::to_string(NV_TENSORRT_MAJOR) + "." +
+        std::to_string(NV_TENSORRT_MINOR) + "." +
+        std::to_string(NV_TENSORRT_PATCH);
+    detector_fingerprint += runtime_stamp;
+    landmarker_fingerprint += runtime_stamp;
     const auto detector_engine = engine_path(detector_model, cfg.runtime.gpu_id);
     const auto landmarker_engine =
         engine_path(landmarker_model, cfg.runtime.gpu_id);
@@ -1819,43 +1838,95 @@ struct FaceDs::Impl {
 
     std::call_once(g_gst_init_once, [] { gst_init(nullptr, nullptr); });
 
-    std::error_code uri_ec;
-    const auto video_abs = std::filesystem::absolute(cfg.source.video, uri_ec);
-    if (uri_ec) {
-      last_error = "cannot resolve video path: " + uri_ec.message();
-      teardown();
-      return false;
-    }
-    std::error_code video_ec;
-    if (!std::filesystem::is_regular_file(video_abs, video_ec) || video_ec) {
-      last_error = video_ec
-                       ? "cannot stat video " + video_abs.string() + ": " +
-                             video_ec.message()
-                       : "video not found: " + video_abs.string();
-      teardown();
-      return false;
-    }
-    GError* uri_error = nullptr;
-    gchar* uri = gst_filename_to_uri(video_abs.string().c_str(), &uri_error);
-    if (!uri) {
-      last_error = "invalid video path: " +
-                   std::string(uri_error ? uri_error->message : "unknown");
-      if (uri_error) g_error_free(uri_error);
-      teardown();
-      return false;
-    }
-
     const int out_w = cfg.deepstream.output_width;
     const int out_h = cfg.deepstream.output_height;
+
+    // Source segment (everything upstream of mux.sink_0) plus the mux live
+    // mode. File sources go through nvurisrcbin (live-source=0); camera
+    // sources use an explicit V4L2 branch (live-source=1 and a
+    // batched-push-timeout of one frame interval). The camera geometry and
+    // format are best-effort probe results: a failed G_FMT query leaves the
+    // constraints out and the pipeline negotiates the format itself.
+    std::ostringstream source_segment;
+    const char* mux_live = "0";
+    long push_timeout_us = 40000;
+    if (cfg.source.has_camera) {
+      detail::CameraProbe cam;
+      if (!detail::ProbeCamera(cfg.source.camera, &cam, &last_error)) {
+        teardown();
+        return false;
+      }
+      // Prefer the rate the device already runs at (VIDIOC_G_PARM): a
+      // capsfilter for a rate the device cannot produce would fail
+      // negotiation. source.camera_fps is the fallback when the probe has no
+      // frame rate. The exact V4L2 rational is preserved (30000/1001 stays
+      // fractional); rounding it to 30/1 is not a rate every camera accepts.
+      int fps_num = cam.fps_numerator;
+      int fps_den = cam.fps_denominator;
+      double probe_fps = cam.fps;
+      if (!(fps_num > 0 && fps_den > 0 && probe_fps > 0.0)) {
+        probe_fps = std::min(240.0, std::max(1.0, cfg.source.camera_fps));
+        fps_num = static_cast<int>(std::lround(probe_fps));
+        fps_den = 1;
+      }
+      if (!std::isfinite(probe_fps) || probe_fps <= 0.0) {
+        probe_fps = static_cast<double>(fps_num) / fps_den;
+      }
+      source_segment << "v4l2src device=/dev/video" << cfg.source.camera
+                     << " do-timestamp=true ! video/x-raw";
+      if (!cam.format.empty()) source_segment << ",format=" << cam.format;
+      if (cam.width > 0) source_segment << ",width=" << cam.width;
+      if (cam.height > 0) source_segment << ",height=" << cam.height;
+      source_segment << ",framerate=" << fps_num << "/" << fps_den << " ! "
+                     << "nvvideoconvert gpu-id=" << cfg.runtime.gpu_id << " ! "
+                     << "capsfilter caps=video/x-raw(memory:NVMM),width="
+                     << out_w << ",height=" << out_h << " ! "
+                     << "mux.sink_0 ";
+      mux_live = "1";
+      push_timeout_us = std::max(
+          1000L, static_cast<long>(std::lround(1000000.0 / probe_fps)));
+    } else {
+      std::error_code uri_ec;
+      const auto video_abs =
+          std::filesystem::absolute(cfg.source.video, uri_ec);
+      if (uri_ec) {
+        last_error = "cannot resolve video path: " + uri_ec.message();
+        teardown();
+        return false;
+      }
+      std::error_code video_ec;
+      if (!std::filesystem::is_regular_file(video_abs, video_ec) || video_ec) {
+        last_error = video_ec
+                         ? "cannot stat video " + video_abs.string() + ": " +
+                               video_ec.message()
+                         : "video not found: " + video_abs.string();
+        teardown();
+        return false;
+      }
+      GError* uri_error = nullptr;
+      gchar* uri = gst_filename_to_uri(video_abs.string().c_str(), &uri_error);
+      if (!uri) {
+        last_error = "invalid video path: " +
+                     std::string(uri_error ? uri_error->message : "unknown");
+        if (uri_error) g_error_free(uri_error);
+        teardown();
+        return false;
+      }
+      source_segment << "nvurisrcbin uri=" << uri << " gpu-id="
+                     << cfg.runtime.gpu_id << " ! "
+                     << "nvvideoconvert gpu-id=" << cfg.runtime.gpu_id << " ! "
+                     << "capsfilter caps=video/x-raw(memory:NVMM),width="
+                     << out_w << ",height=" << out_h << " ! "
+                     << "mux.sink_0 ";
+      g_free(uri);
+    }
+
     std::ostringstream launch;
-    launch << "nvurisrcbin uri=" << uri << " gpu-id=" << cfg.runtime.gpu_id
-           << " ! "
-           << "nvvideoconvert gpu-id=" << cfg.runtime.gpu_id << " ! "
-           << "capsfilter caps=video/x-raw(memory:NVMM),width=" << out_w
-           << ",height=" << out_h << " ! "
-           << "mux.sink_0 nvstreammux name=mux batch-size=1 width=" << out_w
+    launch << source_segment.str()
+           << "nvstreammux name=mux batch-size=1 width=" << out_w
            << " height=" << out_h << " gpu-id=" << cfg.runtime.gpu_id
-           << " live-source=0 batched-push-timeout=40000 ! "
+           << " live-source=" << mux_live << " batched-push-timeout="
+           << push_timeout_us << " ! "
            << "nvvideoconvert gpu-id=" << cfg.runtime.gpu_id << " ! "
            << "capsfilter caps=video/x-raw(memory:NVMM),format=RGBA,width="
            << out_w << ",height=" << out_h << " ! "
@@ -1875,7 +1946,6 @@ struct FaceDs::Impl {
              << ",height=" << out_h << " ! ";
     }
     launch << "appsink name=sink sync=false max-buffers=2 drop=false";
-    g_free(uri);
 
     GError* parse_error = nullptr;
     pipeline = gst_parse_launch(launch.str().c_str(), &parse_error);

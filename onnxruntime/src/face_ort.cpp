@@ -86,6 +86,14 @@ bool FaceOrt::init(const face::Config& config) {
     return false;
   }
 
+  // The library API validates the supplied config itself; a direct caller
+  // must not silently run with an invalid threshold or detector variant.
+  std::string validation_error;
+  if (!face::ValidateConfig(config, &validation_error)) {
+    im.last_error = validation_error;
+    return false;
+  }
+
   std::error_code ec;
   const auto& detector_model =
       config.detector.variant == "far" ? config.detector_far
@@ -104,7 +112,8 @@ bool FaceOrt::init(const face::Config& config) {
   try {
     im.pipeline = std::make_unique<detail::FacePipeline>(
         detector_model.string(), config.landmarker.string(),
-        config.runtime.providers, config.face.min_score, config.face.nms_iou);
+        config.runtime.providers, config.runtime.gpu_id, config.face.min_score,
+        config.face.nms_iou);
   } catch (const Ort::Exception& e) {
     im.last_error = std::string("onnxruntime: ") + e.what();
     return false;
@@ -224,7 +233,6 @@ face::Result FaceOrt::process() {
   } catch (const std::exception& e) {
     pipeline_error = e.what();
   }
-  const auto t_end = Impl::Clock::now();
 
   {
     std::lock_guard<std::mutex> lock(im.config_mutex);
@@ -259,11 +267,27 @@ face::Result FaceOrt::process() {
     result.face = std::move(face_out);
   }
 
-  // ---- timing ----
+  // ---- delivered pixels (owned copy; never aliases the capture buffer) ----
+  if (im.config.runtime.deliver_frames && ran && pipeline_error.empty()) {
+    face::Frame delivered;
+    delivered.format = face::PixelFormat::kBgr8;
+    delivered.stride = static_cast<int>(frame.step[0]);
+    const size_t row_bytes = frame.step[0];
+    delivered.pixels.resize(row_bytes * static_cast<size_t>(frame.rows));
+    for (int r = 0; r < frame.rows; ++r) {
+      std::memcpy(&delivered.pixels[static_cast<size_t>(r) * row_bytes],
+                  frame.ptr(r), row_bytes);
+    }
+    result.frame = std::move(delivered);
+  }
+
+  // ---- timing (total ends after pixel delivery: its documented span is
+  // read start -> result return, so the owned-copy cost is inside it) ----
+  const auto t_finish = Impl::Clock::now();
   const bool timing = im.config.runtime.timing;
   result.timing.consumer_wait = Impl::not_applicable();  // ORT: structural
   if (timing && ran && pipeline_error.empty()) {
-    const double total_ms = Impl::ms_between(t_start, t_end);
+    const double total_ms = Impl::ms_between(t_start, t_finish);
     result.timing.total = Impl::measured(total_ms);
     result.timing.capture = Impl::measured(capture_ms);
     result.timing.detect = Impl::measured(
@@ -293,20 +317,6 @@ face::Result FaceOrt::process() {
         result.face ? Impl::unavailable() : Impl::not_applicable();
     result.timing.active = Impl::unavailable();
     result.timing.total = Impl::unavailable();
-  }
-
-  // ---- delivered pixels (owned copy; never aliases the capture buffer) ----
-  if (im.config.runtime.deliver_frames && ran && pipeline_error.empty()) {
-    face::Frame delivered;
-    delivered.format = face::PixelFormat::kBgr8;
-    delivered.stride = static_cast<int>(frame.step[0]);
-    const size_t row_bytes = frame.step[0];
-    delivered.pixels.resize(row_bytes * static_cast<size_t>(frame.rows));
-    for (int r = 0; r < frame.rows; ++r) {
-      std::memcpy(&delivered.pixels[static_cast<size_t>(r) * row_bytes],
-                  frame.ptr(r), row_bytes);
-    }
-    result.frame = std::move(delivered);
   }
   return result;
 }

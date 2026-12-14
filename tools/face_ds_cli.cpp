@@ -1,6 +1,6 @@
 // face_ds_cli — headless DeepStream backend runner.
 //
-// Runs the face::ds backend over a video file with the shared JSON
+// Runs the face::ds backend over a video file or camera with the shared JSON
 // configuration, optionally writing parity-baseline JSON records and
 // printing a timing summary and the per-frame state map statistics.
 
@@ -24,6 +24,8 @@ namespace {
 struct Options {
   std::string config_path;
   std::string video;
+  bool have_camera = false;
+  int camera = -1;
   std::string detector;
   std::string min_score;
   std::string nms_iou;
@@ -46,6 +48,7 @@ void usage(const char* argv0) {
       << "  --config PATH       JSON config (default: $FACE_REPO_ROOT/config.json,"
       << " then ./config.json, then built-in defaults)\n"
       << "  --video PATH        input video file (overrides source.video)\n"
+      << "  --camera INDEX      camera device index (overrides source.camera)\n"
       << "  --detector near|far detector variant (overrides detector.variant)\n"
       << "  --min-score F       detector score threshold (overrides face.min_score)\n"
       << "  --nms-iou F         NMS IoU threshold (overrides face.nms_iou)\n"
@@ -56,7 +59,7 @@ void usage(const char* argv0) {
       << "                      deepstream.rotate_landmarks)\n"
       << "  --preprocess-lib P  libface_ds_preprocess.so (overrides\n"
       << "                      deepstream.preprocess_lib_path)\n"
-      << "  --max-frames N      stop after N frames (0 = whole video)\n"
+      << "  --max-frames N      stop after N frames (0 = whole source)\n"
       << "  --json PATH         write per-frame baseline records as JSON\n"
       << "  --sample-every N    write landmarks only every Nth frame (0 = all)\n"
       << "  --timing            enable runtime.timing and print a summary\n"
@@ -97,6 +100,9 @@ int main(int argc, char** argv) {
       opt.config_path = value("--config");
     } else if (arg == "--video") {
       opt.video = value("--video");
+    } else if (arg == "--camera") {
+      opt.camera = std::stoi(value("--camera"));
+      opt.have_camera = true;
     } else if (arg == "--detector") {
       opt.detector = value("--detector");
     } else if (arg == "--min-score") {
@@ -145,8 +151,12 @@ int main(int argc, char** argv) {
     std::cerr << "[config] " << warning << "\n";
   }
 
-  // CLI overrides.
+  // CLI overrides. A camera setting takes priority over a video setting.
   if (!opt.video.empty()) config.source.video = opt.video;
+  if (opt.have_camera) {
+    config.source.camera = opt.camera;
+    config.source.has_camera = true;
+  }
   if (!opt.detector.empty()) config.detector.variant = opt.detector;
   if (!opt.min_score.empty()) config.face.min_score = std::stof(opt.min_score);
   if (!opt.nms_iou.empty()) config.face.nms_iou = std::stof(opt.nms_iou);
@@ -172,9 +182,9 @@ int main(int argc, char** argv) {
     std::cerr << "error: " << validation_error << "\n";
     return 1;
   }
-  if (config.source.video.empty()) {
-    std::cerr << "error: --video is required (or set source.video in the "
-                 "config); this build does not support camera sources\n";
+  if (!config.source.has_camera && config.source.video.empty()) {
+    std::cerr << "error: --video or --camera is required "
+                 "(or set source.video/source.camera in the config)\n";
     return 2;
   }
 
@@ -197,14 +207,20 @@ int main(int argc, char** argv) {
   std::cout << "backend: deepstream  detector: " << config.detector.variant
             << "-range  rotate: "
             << (config.deepstream.rotate_landmarks ? "yes" : "no") << "\n"
-            << "source: " << config.source.video << "  init: " << std::fixed
-            << std::setprecision(1) << backend.init_ms() << " ms\n";
+            << "source: "
+            << (config.source.has_camera
+                    ? "camera " + std::to_string(config.source.camera)
+                    : config.source.video)
+            << "  init: " << std::fixed << std::setprecision(1)
+            << backend.init_ms() << " ms\n";
 
   if (json) {
     json << "{\"meta\":{\"backend\":\"ds\",\"detector\":\""
          << config.detector.variant << "\",\"video\":\""
          << baseline_meta::json_escape(config.source.video)
-         << "\",\"sample_every\":" << opt.sample_every
+         << "\",\"camera\":" << (config.source.has_camera ? config.source.camera
+                                                          : -1)
+         << ",\"sample_every\":" << opt.sample_every
          << ",\"units\":\"pixels\",\"precision\":\"fp32\""
          << ",\"rotate_landmarks\":"
          << (config.deepstream.rotate_landmarks ? "true" : "false")

@@ -21,7 +21,7 @@
     "camera": null,
     "fallback_fps": 30.0,
     "camera_fps": 30.0,
-    "pace": false
+    "pace": true
   },
   "runtime": {
     "gpu_id": 0,

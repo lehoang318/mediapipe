@@ -37,9 +37,11 @@ def _percentile(sorted_values: Sequence[float], fraction: float) -> float:
     return sorted_values[index]
 
 
-def _stats(values: List[float]) -> Dict[str, float]:
+def _stats(values: List[float]) -> Dict[str, Optional[float]]:
     if not values:
-        return {"mean": 0.0, "median": 0.0, "p95": 0.0, "n": 0}
+        # Unavailable, never a fabricated 0.0: a consumer must not read an
+        # empty statistic as perfect agreement.
+        return {"mean": None, "median": None, "p95": None, "n": 0}
     ordered = sorted(values)
     return {
         "mean": math.fsum(values) / len(values),
@@ -109,11 +111,16 @@ def match_pair(ref_face: dict, cand_face: dict, cfg: dict) -> dict:
 
 
 def compute_metrics(ref_frames: Sequence[Frame], cand_frames: Sequence[Frame],
-                    alignment, cfg: dict, warmup: int) -> dict:
+                    alignment, cfg: dict, warmup: int,
+                    allowed_ref_frames: Optional[set] = None) -> dict:
     """Agreement metrics over the aligned pairs. Warm-up frames are excluded
     (they belong to the warm-up phase on both sides); unaligned pairs and
     error frames are excluded with counts. Scaled runs are handled by the
-    caller (metrics are not computed at all)."""
+    caller (metrics are not computed at all).
+
+    `allowed_ref_frames` restricts the computation to the four-way coverage
+    intersection, so every approach is scored over the same reference frames
+    rather than over its own possibly different aligned subset."""
     ref_by_index = {f.frame_index: f for f in ref_frames}
     cand_by_index = {f.frame_index: f for f in cand_frames}
     # Scaled runs never reach this function: run.py reports their timing but
@@ -133,11 +140,16 @@ def compute_metrics(ref_frames: Sequence[Frame], cand_frames: Sequence[Frame],
     box_ious: List[float] = []
     presence_deltas: List[float] = []
     match_reasons: Dict[str, int] = {}
-    excluded = {"warmup": 0, "error_frames": 0, "unaligned": 0}
+    excluded = {"warmup": 0, "error_frames": 0, "unaligned": 0,
+                "outside_intersection": 0}
 
     for pair in alignment.pairs:
         ref = ref_by_index.get(pair.ref_frame)
         if ref is None:
+            continue
+        if allowed_ref_frames is not None \
+                and pair.ref_frame not in allowed_ref_frames:
+            excluded["outside_intersection"] += 1
             continue
         if pair.method not in ALIGNED:
             excluded["unaligned"] += 1
@@ -237,5 +249,7 @@ def compute_metrics(ref_frames: Sequence[Frame], cand_frames: Sequence[Frame],
         "box_iou_same_source": (_stats(box_ious) if box_ious else None),
         "presence_mean_abs_diff": (_stats(presence_deltas)
                                    if presence_deltas else None),
+        "coverage_intersection": (len(allowed_ref_frames)
+                                  if allowed_ref_frames is not None else None),
         "excluded": excluded,
     }

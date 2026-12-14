@@ -179,6 +179,23 @@ def test_alignment_missing_first():
     check(rest == 19, f"the other 19 frames still pair by PTS (got {rest})")
 
 
+def test_alignment_trusted_pts_not_overridden():
+    section("alignment: trusted timestamps are not overridden by content")
+    ref = mk_frames(4)
+    # Candidate timestamps are reliable but shifted by one second, and the
+    # content is identical (uniform frames). The PTS gate is authoritative
+    # while both runs have usable timestamps; content pairing must not
+    # silently pair the time-shifted frames.
+    cand = mk_frames(4, pts_start=1_000_000_000)
+    for frame in ref:
+        frame.dhash = cand[0].dhash = 0x1234
+    alignment = align(ref, cand, REF_HEADER, CAND_HEADER, EVAL_CFG)
+    check(alignment.counts["content"] == 0,
+          "content fallback is disabled while timestamps are trusted")
+    check(alignment.counts["missing"] == 4,
+          "time-shifted frames are marked missing")
+
+
 def test_alignment_missing_middle():
     section("alignment: missing middle frame (acceptance 2)")
     ref = mk_frames(20)
@@ -638,7 +655,9 @@ def test_load_frames():
 
 def main():
     for test in (test_collector, test_alignment_happy,
-                 test_alignment_missing_first, test_alignment_missing_middle,
+                 test_alignment_missing_first,
+                 test_alignment_trusted_pts_not_overridden,
+                 test_alignment_missing_middle,
                  test_alignment_repeated_pts, test_alignment_unavailable_pts,
                  test_alignment_gross_mismatch, test_alignment_vfr,
                  test_alignment_ambiguous, test_alignment_timing_basis_mismatch,

@@ -84,6 +84,9 @@ int main(int argc, char** argv) {
   config.source.has_camera = false;
   if (!opt.detector.empty()) config.detector.variant = opt.detector;
   if (opt.gpu_id >= 0) config.runtime.gpu_id = opt.gpu_id;
+  // Main runs are the no-delivery benchmark; only the verification re-run
+  // needs owned pixels. This overrides a shared config that enables delivery.
+  config.runtime.deliver_frames = opt.verify_frames;
 
   std::string validation_error;
   if (!face::ValidateConfig(config, &validation_error)) {

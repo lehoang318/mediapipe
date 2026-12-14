@@ -13,12 +13,12 @@ pretrained/
 
 # C++ build trees
 build/
-build-ds/
+build-*/
 tests/consumer/build*/
 tests/fixtures/clips/
 
-# Evaluation runs (eval.run outputs; DeepStream runs write root-owned files,
-# remove with: docker run --rm -v $PWD:$PWD faceframework-ds:latest rm -rf runs)
+# Evaluation runs (eval.run outputs). Files written by an older root-owned image
+# can be removed with: docker run --rm --user 0:0 -v $PWD:$PWD -w $PWD faceframework-all:latest rm -rf runs
 runs/
 
 # Editors / OS

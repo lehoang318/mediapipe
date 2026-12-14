@@ -13,8 +13,9 @@ reported. With --verify-frames every successful approach is re-run with
 delivered/own frames and fingerprints, and the verify manifests are merged
 into the main ones (the alignment content gate).
 
-Run this module with a Python that has cv2+numpy (the repo .venv); the
-approach runners themselves use the interpreters configured in eval.json.
+Run it through the image: container/run.sh --eval [options]. On a host the
+module only relays its arguments to that wrapper. Inside the image the approach
+runners use the interpreters and binaries configured in eval.json.
 """
 
 from __future__ import annotations
@@ -34,6 +35,11 @@ def _resolve(path_str: str) -> Path:
     """Relative paths in eval.json resolve against the repo root."""
     path = Path(path_str)
     return path if path.is_absolute() else REPO_ROOT / path
+
+
+def inside_container() -> bool:
+    """Distinguish the shipped image from a host invocation."""
+    return Path("/opt/face-app").is_dir()
 
 
 def load_eval_config(path: Path) -> dict:
@@ -112,13 +118,15 @@ def runner_args(args, eval_cfg: dict, video: Path, out_dir: Path,
 
 
 def build_command(env: dict, argv: List[str], video: Path) -> List[str]:
-    if "module" in env:
-        return [env["python"], "-m", env["module"], *argv]
-    if "binary" in env:
-        return [env["binary"], *argv]
+    """Host launcher commands; inside the image runners use their own processes."""
+    if inside_container():
+        if "module" in env:
+            return [env["python"], "-m", env["module"], *argv]
+        if "binary" in env:
+            return [str(REPO_ROOT / env["binary"]), *argv]
+        raise ValueError("container environments must use python+module or binary")
     if "command" in env:
-        # container/run.sh resolves and prepends --video itself; drop the
-        # runner's own --video pair to avoid a duplicate.
+        # The host wrapper already resolves --video; do not pass it twice.
         without_video = []
         skip_next = False
         for token in argv:
@@ -130,6 +138,10 @@ def build_command(env: dict, argv: List[str], video: Path) -> List[str]:
                 continue
             without_video.append(token)
         return [*env["command"], "--video", str(video), *without_video]
+    if "module" in env:
+        return [env["python"], "-m", env["module"], *argv]
+    if "binary" in env:
+        return [env["binary"], *argv]
     raise ValueError(f"environment has no python/binary/command: {env}")
 
 
@@ -245,6 +257,12 @@ def main(argv=None) -> int:
     parser.add_argument("--runs-dir", default=None)
     parser.add_argument("--run-id", default=None)
     args = parser.parse_args(argv)
+    if not inside_container():
+        # Host relay only: container/run.sh maps the video/config paths and
+        # runs this module inside the image (the runners never leave it).
+        forwarded = argv if argv is not None else sys.argv[1:]
+        wrapper = str(REPO_ROOT / "container" / "run.sh")
+        return subprocess.run([wrapper, "--eval", *forwarded]).returncode
 
     eval_cfg = load_eval_config(Path(args.config))
     video = _resolve(args.video)
@@ -312,20 +330,40 @@ def main(argv=None) -> int:
             entry["log_tail"] = ["accuracy JSONL header missing"]
 
         if args.verify_frames:
+            entry["verify_required"] = True
             vcmd = build_command(env, argv + ["--verify-frames"], video)
             vrc, vtail = run_logged(vcmd, run_dir / f"{approach}.verify.log",
                                     timeout)
             if vrc == 0:
-                entry["verify"] = merge_verify_manifests(run_dir, approach)
+                verify = merge_verify_manifests(run_dir, approach)
             else:
-                entry["verify"] = {
+                verify = {
                     "errors": [f"verify run failed (rc={vrc})"],
                     "merged": 0, "unmerged": 0, "identity_mismatch": 0,
                     "buffer_stable_true": 0, "buffer_stable_false": 0,
                     "buffer_stable_absent": 0}
                 print(f"[{approach}] verify run FAILED; main artifacts kept")
+            # Verification is a gate: a failed or identity-mismatched pass
+            # cannot corroborate frame identity, so this approach's accuracy
+            # is excluded (timing is still reported). Never fall back to
+            # unverified PTS-only metrics.
+            verify_ok = (not verify.get("errors")
+                         and not verify.get("identity_mismatch")
+                         and not verify.get("unmerged")
+                         and (verify.get("merged", 0) > 0
+                              or entry.get("accuracy_records", 0) == 0))
+            entry["verify_ok"] = bool(verify_ok)
+            entry["verify"] = verify
+            if not verify_ok:
+                print(f"[{approach}] frame verification failed; accuracy "
+                      "metrics excluded", file=sys.stderr)
 
     reference = "py_mp" if results.get("py_mp", {}).get("status") == "ok" else None
+    if reference and results[reference].get("verify_required") \
+            and not results[reference].get("verify_ok"):
+        print("error: the MediaPipe reference failed frame verification — "
+              "accuracy metrics are skipped", file=sys.stderr)
+        reference = None
     if reference is None and "py_mp" in approaches:
         print("warning: the MediaPipe reference failed or was skipped — "
               "accuracy metrics are skipped", file=sys.stderr)
@@ -352,6 +390,11 @@ def main(argv=None) -> int:
         else:
             ref_frames = load_frames(ref_manifest, ref_accuracy)
 
+    # Metrics are computed in a second pass over the four-way coverage
+    # intersection: every approach must be scored over the same reference
+    # frames, not over its own aligned subset (which would compare different
+    # parts of the video between approaches).
+    metric_pending: Dict[str, Tuple[list, object]] = {}
     for approach in approaches:
         entry = results[approach]
         if entry.get("status") != "ok" or approach == reference:
@@ -387,12 +430,25 @@ def main(argv=None) -> int:
             # content: such a run is not used for accuracy (the plan), only
             # its timing is reported.
             labels["content_mismatch"] = True
-        if labels.get("scaled") or labels.get("content_mismatch"):
+        if entry.get("verify_required") and not entry.get("verify_ok"):
+            labels["verify_failed"] = True
+        if labels.get("scaled") or labels.get("content_mismatch") \
+                or labels.get("verify_failed"):
             entry["metrics"] = None  # geometry excluded; timing reported
         else:
-            entry["metrics"] = compute_metrics(ref_frames, cand_frames,
-                                               alignment, eval_cfg,
-                                               args.warmup)
+            metric_pending[approach] = (cand_frames, alignment)
+
+    if metric_pending:
+        from eval.alignment import ALIGNED
+        common = None
+        for _, alignment in metric_pending.values():
+            frames = {pair.ref_frame for pair in alignment.pairs
+                      if pair.method in ALIGNED}
+            common = frames if common is None else common & frames
+        for approach, (cand_frames, alignment) in metric_pending.items():
+            results[approach]["metrics"] = compute_metrics(
+                ref_frames, cand_frames, alignment, eval_cfg, args.warmup,
+                allowed_ref_frames=common)
 
     # ---- summary artifacts ----
     from eval import report as report_mod
@@ -439,7 +495,13 @@ def main(argv=None) -> int:
 
     failed = [a for a in approaches
               if results[a].get("status") not in ("ok", "no_environment")]
-    if failed or (reference is None and "py_mp" in approaches):
+    unverified = [a for a in approaches
+                  if results[a].get("verify_required")
+                  and not results[a].get("verify_ok")]
+    if failed or unverified or (reference is None and "py_mp" in approaches):
+        if unverified:
+            print(f"error: frame verification failed for {unverified}; "
+                  "their accuracy metrics were excluded", file=sys.stderr)
         return 1
     return 0
 

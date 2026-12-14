@@ -323,6 +323,7 @@ def align(ref_frames: Sequence[Frame], cand_frames: Sequence[Frame],
     for ref_pos, ref in enumerate(ref_frames):
         pair = Pair(ref_frame=ref.frame_index, cand_frame=None)
         matched = False
+        gate_ran = False  # trusted timestamps were available for this frame
 
         # --- 1. timestamp gate ---
         if (trust_pts and ref.pts_ns >= 0 and ref.frame_index not in ref_bad):
@@ -334,6 +335,7 @@ def align(ref_frames: Sequence[Frame], cand_frames: Sequence[Frame],
                 local = _local_intervals(ref_frames, ref_pos)
                 tol = 0.5 * local if local > 0 else global_tol
             if tol is not None:
+                gate_ran = True
                 best_pos = None
                 best_diff = None
                 scan = pointer
@@ -373,7 +375,17 @@ def align(ref_frames: Sequence[Frame], cand_frames: Sequence[Frame],
                         last_source = cand.source_index
 
         # --- 2/4. fallback: source_index + content verification ---
-        if not matched:
+        if not matched and gate_ran:
+            # Both runs carried fully trusted, strictly increasing timestamps
+            # (trust_pts required pts_quality == "ok" on both sides). The
+            # timestamp gate is therefore authoritative: a missing match means
+            # the candidate frame is absent, not that content may override the
+            # timestamps. Content pairing would silently pair time-shifted
+            # frames, which the plan forbids while PTS is usable.
+            pair.method = "missing"
+            pair.note = "trusted timestamps present but no candidate within " \
+                        "tolerance"
+        elif not matched:
             cand_pos = None
             for pos in by_source.get(ref.source_index, ()):
                 if pos not in used:

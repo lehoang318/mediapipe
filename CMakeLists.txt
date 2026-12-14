@@ -11,13 +11,38 @@ endif()
 option(FACE_BUILD_ORT "Build the ONNX Runtime backend (face::ort)" ON)
 option(FACE_BUILD_TOOLS "Build the CLI tools" ON)
 option(FACE_BUILD_EVAL "Build the evaluation runners (iteration 2)" OFF)
-option(FACE_BUILD_GTK "Build the GTK example (iteration 3)" OFF)
+set(FACE_BUILD_GTK "AUTO" CACHE STRING
+    "Build the GTK example (iteration 3): ON (require), OFF (skip), AUTO (detect)")
 option(FACE_INSTALL "Install headers, libraries and package configs" ON)
 option(FACE_DS_SHARED "Build and install face_ds as a shared library" ON)
 set(FACE_BUILD_DS "AUTO" CACHE STRING
     "Build the DeepStream backend: ON (require), OFF (skip), AUTO (detect)")
 
 set(HOME_LOCAL "$ENV{HOME}/.local")
+
+# --- GTK example availability (AUTO detects GTK4; ON requires it) ---
+if(FACE_BUILD_GTK STREQUAL "AUTO" OR FACE_BUILD_GTK STREQUAL "ON")
+  include(FindPkgConfig)
+endif()
+if(FACE_BUILD_GTK STREQUAL "AUTO")
+  pkg_check_modules(GTK4 gtk4)
+  if(GTK4_FOUND AND FACE_BUILD_TOOLS)
+    set(FACE_BUILD_GTK ON)
+    message(STATUS "GTK4        : ${GTK4_VERSION} (example enabled)")
+  elseif(GTK4_FOUND)
+    set(FACE_BUILD_GTK OFF)
+    message(STATUS
+      "GTK4 found but FACE_BUILD_TOOLS=OFF; the GTK example needs the shared "
+      "renderer (face_render), so it is skipped")
+  else()
+    set(FACE_BUILD_GTK OFF)
+    message(STATUS
+      "GTK4 not found; the GTK example is skipped (install libgtk-4-dev, "
+      "or pass -DFACE_BUILD_GTK=ON to require it)")
+  endif()
+elseif(NOT FACE_BUILD_GTK STREQUAL "ON" AND NOT FACE_BUILD_GTK STREQUAL "OFF")
+  message(FATAL_ERROR "FACE_BUILD_GTK must be ON, OFF or AUTO")
+endif()
 
 # --- OpenCV (ORT backend and tools) ---
 if(FACE_BUILD_ORT OR FACE_BUILD_GTK)
@@ -74,7 +99,7 @@ if(FACE_BUILD_DS STREQUAL "AUTO")
   else()
     message(STATUS
       "DeepStream SDK not found; face::ds disabled "
-      "(build in the faceframework-ds image or set -DFACE_BUILD_DS=ON)")
+      "(build in the project image with container/build.sh or set -DFACE_BUILD_DS=ON)")
   endif()
 elseif(FACE_BUILD_DS STREQUAL "ON")
   set(FACE_BUILD_DS_RESOLVED ON)

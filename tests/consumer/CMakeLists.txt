@@ -13,8 +13,8 @@ project(face_consumers CXX)
 #       -DCMAKE_PREFIX_PATH="$PWD/build/install" -DFACE_CONSUMER_ORT=OFF
 #     cmake --build tests/consumer/build-ds -j
 #
-# The DeepStream consumer is built inside the faceframework-ds image (the
-# host has no DeepStream SDK); the ONNX Runtime consumer on the host.
+# Both consumers are built inside the project image by container/test.sh,
+# which enables each consumer only when its backend is installed.
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
